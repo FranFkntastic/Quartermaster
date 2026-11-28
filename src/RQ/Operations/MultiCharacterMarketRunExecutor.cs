@@ -148,8 +148,9 @@ public sealed class MultiCharacterMarketRunExecutor
     public Task? ActiveTask { get; private set; }
     public string? PersistenceError { get; private set; }
     public bool CanStart => !disposed && !IsRunning && markets.CanStart;
-    /// <summary>Clear is open whenever no run is going and no courier run is still running.</summary>
-    public bool CanClear => !disposed && !IsRunning && Result is not null && !courier.IsActive;
+    /// <summary>Clear is open whenever no run is going and no courier run is active or holding unsettled custody.</summary>
+    public bool CanClear => !disposed && !IsRunning && Result is not null && !courier.IsActive &&
+                            !(Result.CourierRun is not null && courier.IsUnresolved);
 
     /// <summary>Whether a plan needs the multi-character path: it lists on another character or names a supply source.</summary>
     public static bool RequiresOrchestration(ListingPlan plan) =>
@@ -393,13 +394,17 @@ public sealed class MultiCharacterMarketRunExecutor
                     throw new StopRunException("Stopped", "The Listing Plan was deleted.");
                 if (latest.Revision != plan.Revision)
                     throw new StopRunException("Stopped", "The Listing Plan changed; the run stopped before the next character.");
-                slice = !ListingPlanCatalog.IsMultiCharacter(latest) && ListingPlanCatalog.SameCharacter(character, latest.Owner)
+                slice = !ListingPlanCatalog.IsMultiCharacter(latest) && ListingPlanCatalog.SameCharacter(snapshot.Owner, latest.Owner)
                     ? latest
-                    : ListingPlanCatalog.ForCharacter(latest, character);
+                    : ListingPlanCatalog.ForCharacter(latest, snapshot.Owner);
                 evaluation = MarketRunPlanner.Evaluate(slice, snapshot.Browser);
-                if (evaluation.IsComplete) break;
-                unknown = evaluation.Items.Select(item => item.UnfilledUnits.UnknownReason ?? item.ReserveAfterRun.UnknownReason)
-                    .FirstOrDefault(reason => reason is not null) ?? "part of its stock is unknown";
+                var bagsObserved = InventoryScanner.PlayerBags.All(bag =>
+                    snapshot.PlayerStorage.ObservedSources.Contains(bag.ToString(), StringComparer.Ordinal));
+                if (bagsObserved && evaluation.IsComplete) break;
+                unknown = !bagsObserved
+                    ? "player bags have not been observed yet"
+                    : evaluation.Items.Select(item => item.UnfilledUnits.UnknownReason ?? item.ReserveAfterRun.UnknownReason)
+                        .FirstOrDefault(reason => reason is not null) ?? "part of its stock is unknown";
             }
             else unknown = $"the client is still logged in as {snapshot.Owner.CharacterName}";
             if (DateTime.UtcNow >= until)

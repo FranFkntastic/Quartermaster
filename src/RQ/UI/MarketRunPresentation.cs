@@ -58,12 +58,18 @@ internal static class MarketRunPresentation
                 var prior = unobserved.GetValueOrDefault(key);
                 unobserved[key] = (prior.Units + a.DesiredUnits, prior.Reason ?? $"{character.CharacterName} has not been observed on this client.");
             }
+        var suppliedByItem = multi.SupplyTransfers
+            .GroupBy(t => (t.ItemId, t.Quality))
+            .ToDictionary(g => g.Key, g => g.Sum(t => t.Quantity));
         var ownItems = owner.Items.ToDictionary(i => (i.ItemId, i.Quality));
         var items = runs.SelectMany(run => run.Items).GroupBy(i => (i.ItemId, i.Quality)).Select(g =>
         {
             var first = g.First();
             var own = ownItems.GetValueOrDefault(g.Key);
             var missing = unobserved.TryGetValue(g.Key, out var gap) ? gap.Reason : null;
+            var rawCraft = MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.CraftUnits));
+            var supplied = suppliedByItem.GetValueOrDefault(g.Key);
+            var netCraft = rawCraft.IsKnown ? Evidence.Known(Math.Max(0, rawCraft.Value - supplied)) : rawCraft;
             return new MarketRunItem(first.ItemId, first.ItemName, first.Quality, g.Sum(i => i.PlannedUnits) + gap.Units,
                 MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.ListedUnits), missing),
                 MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.SpareUnits), missing),
@@ -71,7 +77,7 @@ internal static class MarketRunPresentation
                 MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.UnfilledUnits), missing),
                 own?.Reserve, own?.ReserveUnits ?? 0,
                 MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.ReserveAfterRun), missing),
-                MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.CraftUnits)));
+                netCraft);
         }).ToList();
         // An item only an unobserved character lists still has its row: planned units, nothing known about it yet.
         foreach (var (key, (units, reason)) in unobserved.Where(entry => items.All(i => (i.ItemId, i.Quality) != entry.Key)).Select(entry => (entry.Key, (entry.Value.Units, entry.Value.Reason!))))
@@ -81,7 +87,9 @@ internal static class MarketRunPresentation
                 Evidence.Unknown<int>(reason), Evidence.Unknown<int>(reason), null, 0, Evidence.Unknown<int>(reason), Evidence.Known(0)));
         }
         var craft = runs.SelectMany(run => run.CraftQueue).GroupBy(l => (l.ItemId, l.Quality))
-            .Select(g => g.First() with { Quantity = g.Sum(l => l.Quantity) }).ToArray();
+            .Select(g => g.First() with { Quantity = Math.Max(0, g.Sum(l => l.Quantity) - suppliedByItem.GetValueOrDefault(g.Key)) })
+            .Where(l => l.Quantity > 0)
+            .ToArray();
         return new MarketRunEvaluation(plan.Id, plan.Revision, runs.SelectMany(run => run.Retainers).ToArray(),
             items.OrderBy(i => i.ItemName, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.Quality).ToArray(), craft)
         {
