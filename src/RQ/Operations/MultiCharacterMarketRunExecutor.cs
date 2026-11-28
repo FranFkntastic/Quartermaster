@@ -240,6 +240,8 @@ public sealed class MultiCharacterMarketRunExecutor
 
             if (planned.SupplyTransfers.Count != 0)
                 await SupplyAsync(record, plan, planned, snapshot).ConfigureAwait(false);
+            else if (planned.Needs.Any(need => need.UncoveredUnits is { IsKnown: true, Value: > 0 }))
+                record.SupplyDetail = "No spare stock available on other characters.";
 
             foreach (var outcome in record.Characters)
             {

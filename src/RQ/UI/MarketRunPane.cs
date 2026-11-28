@@ -75,14 +75,17 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         cacheKey = key; cachedDraft = draft;
         var view = MarketRunPresentation.PlanView(draft);
         var plan = view;
+        var local = view.Owner;
         multi = null;
         unobservedItems = [];
         if (MultiCharacterMarketRunExecutor.RequiresOrchestration(view))
         {
-            // Every character is planned over its own projection; the owner's slice keeps the stow and move figures below.
+            // Every character is planned over its own projection; the logged-in character's slice (the owner's, unless a
+            // participant opened a shared plan) keeps the stow and move figures below, over its live projection.
+            local = runtime.Owner.HasStableIdentity ? runtime.Owner : view.Owner;
             multi = MultiCharacterMarketRunPlanner.Evaluate(view, MarketRunPresentation.Projections(runtime, Courier, view));
-            plan = multi.RunFor(view.Owner)?.Plan ?? ListingPlanCatalog.ForCharacter(view, view.Owner);
-            run = multi.RunFor(view.Owner)?.Run ?? MarketRunPlanner.Evaluate(plan, runtime.Browser);
+            plan = multi.RunFor(local)?.Plan ?? ListingPlanCatalog.ForCharacter(view, local);
+            run = multi.RunFor(local)?.Run ?? MarketRunPlanner.Evaluate(plan, runtime.Browser);
         }
         else run = MarketRunPlanner.Evaluate(plan, runtime.Browser);
         stowByItem = [];
@@ -120,9 +123,9 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
             var owner = run;
             multiHasWork = multi.SupplyTransfers.Count > 0 || multi.UnobservedCharacters.Count > 0 ||
                 MarketRunExecutor.HasWork(owner, reorganizeRetainers) ||
-                multi.PerCharacterRuns.Any(r => !ListingPlanCatalog.SameCharacter(r.Character, view.Owner) &&
+                multi.PerCharacterRuns.Any(r => !ListingPlanCatalog.SameCharacter(r.Character, local) &&
                     (!r.Run.IsComplete || MarketRunExecutor.HasWork(r.Run, false)));
-            run = MarketRunPresentation.Combine(view, multi, owner);
+            run = MarketRunPresentation.Combine(view, multi, owner, local);
             unobservedItems = run.Items.Where(i => !i.ListedUnits.IsKnown).Select(i => (i.ItemId, i.Quality)).ToHashSet();
         }
         items = MarketRunPresentation.DisplayItems(run, draft);

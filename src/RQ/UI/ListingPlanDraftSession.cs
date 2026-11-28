@@ -29,6 +29,8 @@ internal sealed class ListingPlanDraftSession(
     private (int Version, long Runtime) issueKey = (-1, -1);
     private IReadOnlyList<ListingPlanValidationIssue> issues = [];
     public ListingPlanDraft? Draft { get; private set; }
+    /// <summary>The logged-in character the draft was loaded for; a shared plan's <see cref="ListingPlanDraft.Owner"/> may be another.</summary>
+    private OwnerScope? draftCharacter;
     public int Version { get; private set; }
     public int ChangeCount { get; private set; }
     public bool IsDirty => ChangeCount > 0;
@@ -49,7 +51,7 @@ internal sealed class ListingPlanDraftSession(
     private void Ensure(OwnerScope owner, QuartermasterState document, BrowserProjection browser)
     {
         if (!owner.HasStableIdentity) return;
-        if (Draft is null || !Draft.Owner.Matches(owner))
+        if (Draft is null || draftCharacter is null || !draftCharacter.Matches(owner))
         {
             Reset(document, owner, browser);
             return;
@@ -80,6 +82,7 @@ internal sealed class ListingPlanDraftSession(
     private void Reset(QuartermasterState document, OwnerScope owner, BrowserProjection browser)
     {
         Draft = ListingPlanCatalog.Draft(document, owner, ActivePlan(document, owner)?.Id, browser);
+        draftCharacter = owner with { };
         ConflictCount = 0;
         MergedElsewhere = false;
         Error = null;
@@ -129,17 +132,17 @@ internal sealed class ListingPlanDraftSession(
         .Select(r => r.RetainerId).ToHashSet();
 
     /// <summary>Whether the roster currently assigns the assignment's retainer to the character it lists on.</summary>
-    private static bool RetainerAvailable(QuartermasterRuntimeSnapshot runtime, ListingPlanAssignment assignment) =>
+    private static bool RetainerAvailable(QuartermasterRuntimeSnapshot runtime, ListingPlanAssignment assignment, OwnerScope planOwner) =>
         runtime.Retainers.GetValueOrDefault(assignment.RetainerId) is { } retainer && retainer.IsCurrentlyAssigned is not false &&
-        ListingPlanCatalog.SameCharacter(retainer.Owner, assignment.EffectiveOwner(runtime.Owner));
+        ListingPlanCatalog.SameCharacter(retainer.Owner, assignment.EffectiveOwner(planOwner));
 
     public IReadOnlyList<ListingPlanValidationIssue> Issues(QuartermasterRuntimeSnapshot runtime)
     {
         if (issueKey == (Version, runtime.Revision)) return issues;
         issueKey = (Version, runtime.Revision);
         return issues = Draft is null ? [] : ListingPlanCatalog.Validate(Draft.Assignments, Draft.Reserves,
-                id => MaxStack(runtime.Browser, id), runtime.Retainers, runtime.Owner)
-            .Concat(ListingPlanCatalog.ValidateSupplySources(Draft.SupplySources, runtime.Owner, Draft.PlanId))
+                id => MaxStack(runtime.Browser, id), runtime.Retainers, Draft.Owner)
+            .Concat(ListingPlanCatalog.ValidateSupplySources(Draft.SupplySources, Draft.Owner, Draft.PlanId))
             .ToArray();
     }
 
@@ -153,12 +156,13 @@ internal sealed class ListingPlanDraftSession(
             var own = validation.Where(i => i.AssignmentId == a.Id && i.Field != "RetainerCapacity").ToArray();
             if (own.Length == 0) continue;
             var fields = new List<string>();
-            if (!RetainerAvailable(runtime, a)) fields.Add("retainer unavailable");
+            if (!RetainerAvailable(runtime, a, Draft!.Owner)) fields.Add("retainer unavailable");
             if (a.ListingCount == 0) fields.Add("listings");
             if (a.QuantityPerListing == 0) fields.Add("quantity");
             if (a.UnitPrice == 0) fields.Add("price");
-            var retainer = a.Character is { } character && !ListingPlanCatalog.SameCharacter(character, runtime.Owner)
-                ? $"{character.CharacterName} · {a.RetainerName}" : a.RetainerName;
+            var listsOn = a.EffectiveOwner(Draft!.Owner);
+            var retainer = !ListingPlanCatalog.SameCharacter(listsOn, runtime.Owner)
+                ? $"{listsOn.CharacterName} · {a.RetainerName}" : a.RetainerName;
             result.Add($"{retainer} · {a.ItemName} ({(fields.Count > 0 ? string.Join(", ", fields) : string.Join(", ", own.Select(i => i.Message)))})");
         }
         foreach (var group in (Draft?.Assignments ?? []).Where(a => a.Enabled).GroupBy(a => a.RetainerId).Where(g => g.Sum(a => a.ListingCount) > MarketRunPlanner.ListingCapacity))
