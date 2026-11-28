@@ -328,7 +328,7 @@ public static class MultiCharacterMarketRunPlanner
                 .Where(pull => pull.Listing.ItemId == key.ItemId && pull.Listing.Quality == quality)
                 .Sum(pull => pull.Listing.Quantity);
             var available = Math.Max(0, item.ReserveAfterRun.Value - pulled - item.UnfilledUnits.Value);
-            var beyond = Math.Max(0, available - item.ReserveUnits);
+            var beyond = Math.Min(available, Math.Max(0, item.ReserveAfterRun.Value - item.UnfilledUnits.Value - item.ReserveUnits));
             return Evidence.Known((beyond, available - beyond));
         }
         if (projection is null)
