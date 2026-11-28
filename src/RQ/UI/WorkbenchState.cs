@@ -47,7 +47,8 @@ public sealed class WorkbenchState
         listingOwner = owner;
         expandedListingRetainers.Clear();
         SelectedListingRetainerId = null;
-        SelectedListingPlanId = null;
+        // The selected plan stays: a shared plan remains open on each of its characters, and SelectedOrDefault falls back
+        // to the new character's default when it does not take part.
         HighlightedListingItem = null;
         ScrollToListingRetainer = false;
         ScrollToListingDetail = null;

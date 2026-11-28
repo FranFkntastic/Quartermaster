@@ -53,6 +53,8 @@ internal sealed class ListingWorkspace
     internal RQ.Interop.ComplicatedMarketBoardItemClient? ItemClient { get; set; }
     private string? itemOpenStatus;
     private IReadOnlyList<ListingRetainerRow> projection = [];
+    /// <summary>The logged-in character when it is not the shared plan's owner: its unlabelled rows list on it, not on the owner.</summary>
+    private OwnerScope? hubCharacter;
     private IReadOnlySet<ulong> dirtyRetainers = new HashSet<ulong>();
     private readonly Dictionary<string, IReadOnlyList<ItemChoice>> catalogs = [];
     private readonly Dictionary<ulong, (string Query, long Revision, IReadOnlyList<DalamudSuggestion<ListingAddChoice>> Values)> choiceCache = [];
@@ -147,7 +149,12 @@ internal sealed class ListingWorkspace
         {
             var savedIds = ListingPlanCatalog.FindPlan(runtime.State, runtime.Owner, draft.PlanId)?.Assignments.Where(a => a.Enabled).Select(a => a.ItemId).ToHashSet() ?? [];
             var current = session.CurrentRetainerIds(runtime);
-            var rows = ListingRetainerProjection.Build(draft, runtime.Browser, current, listability, savedIds).ToList();
+            // The logged-in character's retainers lead, unlabelled; on a shared plan it may not be the plan owner.
+            hubCharacter = ListingPlanCatalog.SameCharacter(draft.Owner, runtime.Owner) ? null : runtime.Owner with { };
+            var rows = (hubCharacter is null
+                ? ListingRetainerProjection.Build(draft, runtime.Browser, current, listability, savedIds)
+                : ListingRetainerProjection.Build(draft, runtime.Browser, current, listability, savedIds, hubCharacter)
+                    .Select(row => row with { Character = null })).ToList();
             rowContext = rows.ToDictionary(r => r.RetainerId, _ => (runtime.Browser, current));
             // Another character's retainers follow the owner's, each labelled with that character; a plan that lists only
             // on its owner, with no other character opened, adds nothing.
@@ -176,7 +183,8 @@ internal sealed class ListingWorkspace
 
     /// <summary>Other characters whose stock may supply this plan: every other identified, non-carrier character.</summary>
     private IReadOnlyList<OwnerScope> SupplyCharacters(QuartermasterRuntimeSnapshot runtime) => courier is null ? [] :
-        courier.Characters(runtime).Where(c => !ListingPlanCatalog.SameCharacter(c, runtime.Owner) && !CourierSession.IsCarrier(runtime, c)).ToArray();
+        courier.Characters(runtime).Where(c => !ListingPlanCatalog.SameCharacter(c, session.Draft?.Owner ?? runtime.Owner) &&
+            !CourierSession.IsCarrier(runtime, c)).ToArray();
 
     /// <summary>Characters other than the owner the draft has slots on, then those opened on it, each once.</summary>
     private IReadOnlyList<OwnerScope> ShownCharacters(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft)
@@ -964,7 +972,7 @@ internal sealed class ListingWorkspace
         var price = session.Draft?.Assignments.FirstOrDefault(a => a.RetainerId == retainer.RetainerId &&
             a.ItemId == choice.ItemId && a.Quality == choice.Quality && a.UnitPrice > 0)?.UnitPrice ?? 0;
         // Across characters one item keeps one price (unified pricing): another character's slot starts at the plan's.
-        if (price == 0 && session.Draft is { } draft && (retainer.Character is not null || HasOtherCharacter(draft)))
+        if (price == 0 && session.Draft is { } draft && (retainer.Character is not null || hubCharacter is not null || HasOtherCharacter(draft)))
             price = draft.Assignments.FirstOrDefault(a => a.ItemId == choice.ItemId && a.Quality == choice.Quality && a.UnitPrice > 0)?.UnitPrice ?? 0;
         Rewrite(retainer, picked, s => s.Assignment is { } a && a.ItemId == choice.ItemId && a.Quality == choice.Quality
             ? (false, null)
@@ -997,7 +1005,7 @@ internal sealed class ListingWorkspace
             else if (currentPlan is not null) rewrites.Add((slot.Key, currentPlan));
             else untouched.Add(slot.Key);
         }
-        if (!changed || session.RewriteSlots(retainer.RetainerId, retainer.RetainerName, rewrites, retainer.Character) is not { } moved) return;
+        if (!changed || session.RewriteSlots(retainer.RetainerId, retainer.RetainerName, rewrites, retainer.Character ?? hubCharacter) is not { } moved) return;
         slotSelection.Clear();
         foreach (var key in untouched.Concat(moved))
             slotSelection.SetSelected(key, true);

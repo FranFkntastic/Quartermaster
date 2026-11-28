@@ -44,12 +44,15 @@ internal static class MarketRunPresentation
     /// across them (the owner's own run, with its stow and move figures, stands in for the owner). Items an unobserved
     /// character lists add that character's planned units and leave their listed and stock figures unknown.
     /// </summary>
-    internal static MarketRunEvaluation Combine(ListingPlan plan, MultiCharacterMarketRunPlan multi, MarketRunEvaluation owner)
+    internal static MarketRunEvaluation Combine(ListingPlan plan, MultiCharacterMarketRunPlan multi, MarketRunEvaluation owner,
+        OwnerScope? local = null)
     {
+        // `owner` is the logged-in character's run: the plan owner's unless a participant opened a shared plan.
+        var here = local ?? plan.Owner;
         var runs = multi.PerCharacterRuns
-            .Select(run => ListingPlanCatalog.SameCharacter(run.Character, plan.Owner) ? owner : run.Run)
+            .Select(run => ListingPlanCatalog.SameCharacter(run.Character, here) ? owner : run.Run)
             .ToList();
-        if (!multi.PerCharacterRuns.Any(run => ListingPlanCatalog.SameCharacter(run.Character, plan.Owner))) runs.Insert(0, owner);
+        if (!multi.PerCharacterRuns.Any(run => ListingPlanCatalog.SameCharacter(run.Character, here))) runs.Insert(0, owner);
         var unobserved = new Dictionary<(uint, ItemQualityPolicy), (int Units, string? Reason)>();
         foreach (var character in multi.UnobservedCharacters)
             foreach (var a in plan.Assignments.Where(a => a.Enabled && a.ItemId > 0 && ListingPlanCatalog.SameCharacter(a.EffectiveOwner(plan.Owner), character)))

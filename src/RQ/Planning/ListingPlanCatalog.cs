@@ -60,15 +60,24 @@ public static class ListingPlanCatalog
 {
     public const int MaxNameLength = 64;
 
-    /// <summary>Every Listing Plan of the owner, by name (case-insensitive) then id.</summary>
+    /// <summary>
+    /// True when <paramref name="character"/> owns the plan, lists on it, or supplies it. A multi-character plan is
+    /// visible and editable from each of its characters; a single-character plan only from its owner.
+    /// </summary>
+    public static bool Participates(ListingPlan plan, OwnerScope character) =>
+        plan.Owner.Matches(character) || SameCharacter(plan.Owner, character) ||
+        plan.Assignments.Any(assignment => SameCharacter(assignment.EffectiveOwner(plan.Owner), character)) ||
+        plan.SupplySources.Any(source => SameCharacter(source, character));
+
+    /// <summary>Every Listing Plan the character participates in, by name (case-insensitive) then id.</summary>
     public static IReadOnlyList<ListingPlan> OwnerPlans(QuartermasterState state, OwnerScope owner) =>
-        state.ListingPlans.Where(plan => plan.Owner.Matches(owner))
+        state.ListingPlans.Where(plan => Participates(plan, owner))
             .OrderBy(plan => plan.Name, StringComparer.OrdinalIgnoreCase)
             .ThenBy(plan => plan.Id)
             .ToArray();
 
     public static ListingPlan? FindPlan(QuartermasterState state, OwnerScope owner, Guid planId) =>
-        state.ListingPlans.FirstOrDefault(plan => plan.Id == planId && plan.Owner.Matches(owner));
+        state.ListingPlans.FirstOrDefault(plan => plan.Id == planId && Participates(plan, owner));
 
     /// <summary>The owner's first plan by name, or null when it has none.</summary>
     public static ListingPlan? DefaultPlan(QuartermasterState state, OwnerScope owner) =>
@@ -86,7 +95,11 @@ public static class ListingPlanCatalog
             return "Name the plan.";
         if (trimmed.Length > MaxNameLength)
             return $"Plan names are at most {MaxNameLength} characters.";
-        return state.ListingPlans.Any(plan => plan.Owner.Matches(owner) && plan.Id != exceptPlanId &&
+        // Unique among the plans each affected character sees: the caller's, and a renamed plan's own characters.
+        var characters = new List<OwnerScope> { owner };
+        if (exceptPlanId is { } id && state.ListingPlans.FirstOrDefault(plan => plan.Id == id) is { } renamed)
+            characters.AddRange(ListingPlanCharacters(renamed));
+        return state.ListingPlans.Any(plan => characters.Any(character => Participates(plan, character)) && plan.Id != exceptPlanId &&
                                               string.Equals(plan.Name.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
             ? $"Another Listing Plan is already named \"{trimmed}\"."
             : null;
@@ -158,7 +171,8 @@ public static class ListingPlanCatalog
             throw new InvalidOperationException(issue);
         var plan = new ListingPlan
         {
-            Owner = owner with { },
+            // The copy keeps the source's owner: unassigned-character rows still mean that owner.
+            Owner = source.Owner with { },
             Name = name,
             UpdatedAtUtc = nowUtc,
             Assignments = source.Assignments.Select(assignment => { var copy = Copy(assignment); copy.Id = Guid.NewGuid(); return copy; }).ToList(),
@@ -252,7 +266,8 @@ public static class ListingPlanCatalog
                 PlanId = existing.Id,
                 SourceRevision = existing.Revision,
                 Name = existing.Name,
-                Owner = owner with { },
+                // The plan's owner, not the logged-in character: a participant editing a shared plan never takes it over.
+                Owner = existing.Owner with { },
                 Assignments = assignments,
                 BaselineAssignments = assignments.Select(Copy).ToList(),
                 Reserves = reserves,
@@ -282,7 +297,7 @@ public static class ListingPlanCatalog
         Func<uint, int> resolveMaxStack,
         IReadOnlySet<ulong> ownerRetainerIds,
         DateTime nowUtc) =>
-        Apply(state, owner, draft, (assignments, reserves) => Validate(assignments, reserves, resolveMaxStack, ownerRetainerIds), nowUtc);
+        Apply(state, owner, draft, (assignments, reserves, _) => Validate(assignments, reserves, resolveMaxStack, ownerRetainerIds), nowUtc);
 
     /// <summary>
     /// <see cref="Apply(QuartermasterState, OwnerScope, ListingPlanDraft, Func{uint, int}, IReadOnlySet{ulong}, DateTime)"/>
@@ -296,16 +311,16 @@ public static class ListingPlanCatalog
         Func<uint, int> resolveMaxStack,
         IReadOnlyDictionary<ulong, CachedRetainer> roster,
         DateTime nowUtc) =>
-        Apply(state, owner, draft, (assignments, reserves) => Validate(assignments, reserves, resolveMaxStack, roster, owner), nowUtc);
+        Apply(state, owner, draft, (assignments, reserves, planOwner) => Validate(assignments, reserves, resolveMaxStack, roster, planOwner), nowUtc);
 
     private static ListingPlan Apply(
         QuartermasterState state,
         OwnerScope owner,
         ListingPlanDraft draft,
-        Func<IReadOnlyList<ListingPlanAssignment>, IReadOnlyList<ListingReserveRule>, IReadOnlyList<ListingPlanValidationIssue>> validate,
+        Func<IReadOnlyList<ListingPlanAssignment>, IReadOnlyList<ListingReserveRule>, OwnerScope, IReadOnlyList<ListingPlanValidationIssue>> validate,
         DateTime nowUtc)
     {
-        if (!owner.HasStableIdentity || !draft.Owner.Matches(owner))
+        if (!owner.HasStableIdentity || (draft.IsNew && !draft.Owner.Matches(owner)))
             throw new InvalidOperationException("Listing Plan owner identity does not match the current owner.");
 
         ListingPlan plan;
@@ -328,6 +343,8 @@ public static class ListingPlanCatalog
         {
             plan = FindPlan(state, owner, draft.PlanId)
                    ?? throw new InvalidOperationException("This Listing Plan was deleted. Discard the draft to continue.");
+            if (!draft.Owner.Matches(plan.Owner))
+                throw new InvalidOperationException("Listing Plan owner identity does not match the current owner.");
             didMerge = plan.Revision != draft.SourceRevision;
             if (didMerge)
             {
@@ -348,7 +365,7 @@ public static class ListingPlanCatalog
             }
         }
 
-        var issues = validate(candidate, candidateReserves).Concat(ValidateSupplySources(candidateSources, owner, plan.Id)).ToArray();
+        var issues = validate(candidate, candidateReserves, plan.Owner).Concat(ValidateSupplySources(candidateSources, plan.Owner, plan.Id)).ToArray();
         if (issues.Length != 0)
             throw new ListingPlanValidationException(issues,
                 didMerge ? candidate.Select(Copy).ToArray() : null,
@@ -755,6 +772,10 @@ public static class ListingPlanCatalog
         }
         return characters.Count == 0 ? [plan.Owner] : characters;
     }
+
+    /// <summary>The plan owner, every character an assignment lists on, and every supply source.</summary>
+    private static IEnumerable<OwnerScope> ListingPlanCharacters(ListingPlan plan) =>
+        plan.Assignments.Select(assignment => assignment.EffectiveOwner(plan.Owner)).Append(plan.Owner).Concat(plan.SupplySources);
 
     /// <summary>True when any enabled assignment lists on a character other than the plan owner.</summary>
     public static bool IsMultiCharacter(ListingPlan plan) =>
