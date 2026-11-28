@@ -41,6 +41,8 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
     private DateTime? startAfterSave;
     private IReadOnlyList<MarketRunItem> items = [];
     internal MarketRunExecutor? Executor { get; set; }
+    /// <summary>Runs plans that list on several characters or name a supply source; bound for the multi-character run pane.</summary>
+    internal MultiCharacterMarketRunExecutor? MultiCharacterRuns { get; set; }
     internal MarketRunHistoryWindow? History { get; set; }
     /// <summary>Opens the Market Placement view, filtered to the named item when given.</summary>
     internal Action<uint>? OpenItem { get; set; }

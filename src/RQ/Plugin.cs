@@ -66,6 +66,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly DalamudInventoryMover inventoryMover;
     private readonly ListingNavigationCoordinator listingNavigation;
     private readonly MarketRunExecutor marketRuns;
+    private readonly MultiCharacterMarketRunExecutor multiCharacterMarketRuns;
     private readonly DalamudOrdinaryGilShop vendorShop;
     private readonly TransferVendorProcurementService vendorProcurement;
     private readonly VendorCatalogLocationObserver vendorCatalogObserver;
@@ -269,9 +270,20 @@ public sealed class Plugin : IDalamudPlugin
                 saddlebagDriver, CountCachedSaddlebagItems, message => log.Information(message),
                 id => dataManager.GetExcelSheet<Lumina.Excel.Sheets.Item>().GetRowOrDefault(id)?.StackSize is > 0 and var size
                     ? checked((int)size) : throw new InvalidOperationException($"Stack size unavailable for item {id}.")),
-            automation, planId => state.Read(s => ListingPlanCatalog.FindPlan(s, CurrentOwner(), planId)), marketRunStore.Save, autoRetainerSuppression, clear: marketRunStore.Clear, warning: message => log.Warning(message),
+            automation, RunningListingPlan, marketRunStore.Save, autoRetainerSuppression, clear: marketRunStore.Clear, warning: message => log.Warning(message),
             information: message => log.Information(message), retainerRoster: cache.Snapshot);
         marketRuns.Restore(marketRunStore.Load());
+        // The running plan as the logged-in character runs it: the plan itself on its owner, and on another character a
+        // multi-character plan lists on, that character's slice. A plan that lists only on its owner resolves as before.
+        ListingPlan? RunningListingPlan(Guid planId) => state.Read(s =>
+        {
+            var owner = CurrentOwner();
+            if (ListingPlanCatalog.FindPlan(s, owner, planId) is { } own) return own;
+            return s.ListingPlans.FirstOrDefault(plan => plan.Id == planId) is { } shared &&
+                ListingPlanCatalog.ParticipatingCharacters(shared).Any(character => ListingPlanCatalog.SameCharacter(character, owner))
+                    ? ListingPlanCatalog.ForCharacter(shared, owner)
+                    : null;
+        });
         activeMarketRuns = marketRuns;
         automaticRetrievals = new(journal, transfers, CurrentOwner, autoRetainerSuppression, message => log.Warning(message));
         runtimeSnapshots = new(scanner, playerInventory, cache, state, CurrentOwner);
@@ -395,6 +407,10 @@ public sealed class Plugin : IDalamudPlugin
         courier.Conductor = new(configDirectory,courierPeer,courierTrade,courierGame,courierGame,courierGame,courierGame,
             transfers,automation,autoRetainerSuppression,s=>log.Warning(s),s=>log.Information(s),AutoRetainerLoaded,courierGame.LifestreamBusy);
         courierPeer.OwnerRun = courier.Conductor.CurrentRun;
+        var multiCharacterRunStore = new MultiCharacterMarketRunStore(Path.Combine(configDirectory, "multi-character-market-run.json"));
+        multiCharacterMarketRuns = new(marketRuns, courier, courierGame, automation, autoRetainerSuppression, () => runtimeSnapshots.Current,
+            CurrentOwner, scanner.ResolveItemMetadata, multiCharacterRunStore, message => log.Warning(message), message => log.Information(message));
+        multiCharacterMarketRuns.Restore(multiCharacterRunStore.Load());
         courierPeer.OwnerActiveRun = courier.Conductor.ActiveRun;
         var courierWorldRegion = courier.WorldRegion!;
         ipc.AttachCourier(new Interop.CourierIpcService(providerInstanceId, courier,
@@ -437,7 +453,7 @@ public sealed class Plugin : IDalamudPlugin
         };
         windows.AddWindow(marketHistory);
         marketCompetition = new(pluginInterface);
-        window.SetMarketRunExecutor(marketRuns, marketHistory, new ComplicatedMarketBoardItemClient(pluginInterface));
+        window.SetMarketRunExecutor(marketRuns, marketHistory, new ComplicatedMarketBoardItemClient(pluginInterface), multiCharacterMarketRuns);
         window.SetMarketCompetition(marketCompetition, configuration, SaveConfiguration);
         agentBridgeViewportCapture = new(
             configDirectory,
@@ -1065,6 +1081,8 @@ public sealed class Plugin : IDalamudPlugin
         // are lifted by the courier trade once the courier has drained. A step that throws never skips the restores.
         DisposalSteps.DisposeAll(
             (name, exception) => pluginLog.Warning($"[Quartermaster] UnloadStepFailed: {name}: {exception.GetType().Name}: {exception.Message}"),
+            // First: a multi-character run must not start another phase while the courier and market runs unload.
+            ("multi-character market runs", () => multiCharacterMarketRuns?.CancelAndWait(TimeSpan.FromSeconds(2))),
             ("courier auto-resume", courier.DisposeAutoResume),
             ("courier conductor unload", () => courier.Conductor?.Unload()),
             ("courier peer link", courierPeer.Dispose),

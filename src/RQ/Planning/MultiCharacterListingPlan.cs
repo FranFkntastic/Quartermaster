@@ -127,10 +127,12 @@ public sealed record MultiCharacterSupplyTransfer(
     OwnerScope Destination,
     uint ItemId,
     string ItemName,
-    bool IsHq,
+    ItemQualityPolicy Quality,
     int Quantity,
     ulong? RetainerId = null)
 {
+    public bool IsHq => Quality == ItemQualityPolicy.HqOnly;
+
     public CourierTransferItem ToCourierItem() => new(ItemId, ItemName, IsHq, Quantity, RetainerId);
 }
 
@@ -257,7 +259,7 @@ public static class MultiCharacterMarketRunPlanner
                         surplus[index] -= quantity;
                         supplied += quantity;
                         transfers.Add(new(sources[index].Character with { }, destination.Character with { }, key.ItemId, name,
-                            key.Quality == ItemQualityPolicy.HqOnly, quantity));
+                            key.Quality, quantity));
                     }
                 needs.Add(new(destination.Character, key.ItemId, name, key.Quality, need, supplied));
             }
