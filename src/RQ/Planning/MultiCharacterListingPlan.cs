@@ -119,8 +119,10 @@ public sealed record CharacterMarketRun(OwnerScope Character, ListingPlan Plan, 
 
 /// <summary>
 /// Units of one plan item a source character's surplus covers for a short destination character, carried by the courier
-/// before the destination's listing pass. <see cref="RetainerId"/>, when set, names the destination retainer to deposit
-/// into; otherwise the units land in the destination's bags, ready to list.
+/// before the destination's listing pass. <see cref="AboveReserveQuantity"/> is the part that came from the source's
+/// stock beyond its own reserve; the rest is drawn from that reserve to fill the destination's unfilled listings, so it
+/// moves craft need to the source instead of reducing it. <see cref="RetainerId"/>, when set, names the destination
+/// retainer to deposit into; otherwise the units land in the destination's bags, ready to list.
 /// </summary>
 public sealed record MultiCharacterSupplyTransfer(
     OwnerScope Source,
@@ -129,6 +131,7 @@ public sealed record MultiCharacterSupplyTransfer(
     string ItemName,
     ItemQualityPolicy Quality,
     int Quantity,
+    int AboveReserveQuantity,
     ulong? RetainerId = null)
 {
     public bool IsHq => Quality == ItemQualityPolicy.HqOnly;
@@ -180,7 +183,9 @@ public sealed record MultiCharacterMarketRunPlan(
 /// supply transfers that move surplus plan stock to short characters first.
 /// <para>
 /// A character's surplus of an item is the stock it would still hold after its own run, less pulled listings (they
-/// return only during that run, after supply), less what its own unfilled listings and reserve still need. Supply
+/// return only during that run, after supply), less what its own unfilled listings still need. Listings outrank
+/// reserves plan-wide: stock beyond a source's reserve is given first, toward any need; its reserve then feeds only
+/// other characters' unfilled listings, never their reserves. Supply
 /// sources are the plan's <see cref="ListingPlan.SupplySources"/> in their order (their whole stock of plan items is
 /// surplus unless they also list), then the other participating characters in plan order. Short characters are filled
 /// in plan order; every transfer draws down its source's remaining surplus, so the same units are never promised
@@ -238,12 +243,13 @@ public static class MultiCharacterMarketRunPlanner
         var needs = new List<MultiCharacterSupplyNeed>();
         foreach (var (key, name) in keys)
         {
-            // Remaining surplus per source for this item; a source whose surplus is unknown promises nothing.
-            var surplus = new int[sources.Count];
+            // Remaining surplus per source for this item, split into what lies beyond its reserve and what its reserve
+            // holds; a source whose surplus is unknown promises nothing.
+            var above = new int[sources.Count];
+            var reserve = new int[sources.Count];
             for (var index = 0; index < sources.Count; index++)
-                surplus[index] = Surplus(sources[index].Character, sources[index].Run, key, Projection(sources[index].Character)) is { IsKnown: true } known
-                    ? known.Value
-                    : 0;
+                if (Surplus(sources[index].Character, sources[index].Run, key, Projection(sources[index].Character)) is { IsKnown: true } known)
+                    (above[index], reserve[index]) = known.Value;
             foreach (var destination in runs)
             {
                 var need = Need(destination.Run, key);
@@ -251,16 +257,35 @@ public static class MultiCharacterMarketRunPlanner
                     continue;
                 var supplied = 0;
                 if (need.IsKnown)
+                {
+                    var fromAbove = new int[sources.Count];
+                    var fromReserve = new int[sources.Count];
+                    // Stock beyond every source's reserve first, toward the whole need.
                     for (var index = 0; index < sources.Count && supplied < need.Value; index++)
                     {
-                        if (surplus[index] <= 0 || ListingPlanCatalog.SameCharacter(sources[index].Character, destination.Character))
+                        if (above[index] <= 0 || ListingPlanCatalog.SameCharacter(sources[index].Character, destination.Character))
                             continue;
-                        var quantity = Math.Min(surplus[index], need.Value - supplied);
-                        surplus[index] -= quantity;
+                        var quantity = Math.Min(above[index], need.Value - supplied);
+                        above[index] -= quantity;
+                        fromAbove[index] = quantity;
                         supplied += quantity;
-                        transfers.Add(new(sources[index].Character with { }, destination.Character with { }, key.ItemId, name,
-                            key.Quality, quantity));
                     }
+                    // Then reserves, only toward the destination's unfilled listings (supplied units list first).
+                    var listingNeed = ListingNeed(destination.Run, key);
+                    for (var index = 0; index < sources.Count && supplied < listingNeed; index++)
+                    {
+                        if (reserve[index] <= 0 || ListingPlanCatalog.SameCharacter(sources[index].Character, destination.Character))
+                            continue;
+                        var quantity = Math.Min(reserve[index], listingNeed - supplied);
+                        reserve[index] -= quantity;
+                        fromReserve[index] = quantity;
+                        supplied += quantity;
+                    }
+                    for (var index = 0; index < sources.Count; index++)
+                        if (fromAbove[index] + fromReserve[index] > 0)
+                            transfers.Add(new(sources[index].Character with { }, destination.Character with { }, key.ItemId, name,
+                                key.Quality, fromAbove[index] + fromReserve[index], fromAbove[index]));
+                }
                 needs.Add(new(destination.Character, key.ItemId, name, key.Quality, need, supplied));
             }
         }
@@ -280,26 +305,38 @@ public static class MultiCharacterMarketRunPlanner
         return Evidence.Known(Math.Max(0, item.UnfilledUnits.Value + item.ReserveUnits - item.ReserveAfterRun.Value));
     }
 
+    /// <summary>The unfilled-listing part of <see cref="Need"/>: what the character's own stock leaves of its unfilled listings.</summary>
+    private static int ListingNeed(MarketRunEvaluation run, ListingItemKey key) =>
+        run.Find(key.ItemId, key.Quality) is { } item && item.UnfilledUnits.IsKnown && item.ReserveAfterRun.IsKnown
+            ? Math.Max(0, item.UnfilledUnits.Value - item.ReserveAfterRun.Value)
+            : 0;
+
     /// <summary>
-    /// Units of the item the character can give away before its own run: for a character that runs the plan, what its
-    /// run leaves beyond its own unfilled listings and reserve, without the pulled listings that only return during that
-    /// run; for a supply-only character (or one that does not run this item), its whole accessible stock of it.
+    /// Units of the item the character can give away before its own run, split into (beyond its reserve, from its
+    /// reserve): for a character that runs the plan, what its run leaves beyond its own unfilled listings, without the
+    /// pulled listings that only return during that run; for a supply-only character (or one that does not run this
+    /// item), its whole accessible stock of it, none of it reserve.
     /// </summary>
-    private static FieldEvidence<int> Surplus(OwnerScope character, CharacterMarketRun? run, ListingItemKey key, BrowserProjection? projection)
+    private static FieldEvidence<(int Above, int Reserve)> Surplus(OwnerScope character, CharacterMarketRun? run, ListingItemKey key, BrowserProjection? projection)
     {
         if (run?.Run.Find(key.ItemId, key.Quality) is { } item)
         {
             if (!item.UnfilledUnits.IsKnown || !item.ReserveAfterRun.IsKnown)
-                return Evidence.Unknown<int>(item.UnfilledUnits.UnknownReason ?? item.ReserveAfterRun.UnknownReason ?? "This item's stock is unknown.");
+                return Evidence.Unknown<(int, int)>(item.UnfilledUnits.UnknownReason ?? item.ReserveAfterRun.UnknownReason ?? "This item's stock is unknown.");
             var quality = key.Quality == ItemQualityPolicy.HqOnly ? FfxivItemQuality.HQ : FfxivItemQuality.NQ;
             var pulled = run.Run.Retainers.SelectMany(retainer => retainer.ListingsToPull)
                 .Where(pull => pull.Listing.ItemId == key.ItemId && pull.Listing.Quality == quality)
                 .Sum(pull => pull.Listing.Quantity);
-            return Evidence.Known(Math.Max(0, item.ReserveAfterRun.Value - pulled - item.UnfilledUnits.Value - item.ReserveUnits));
+            var available = Math.Max(0, item.ReserveAfterRun.Value - pulled - item.UnfilledUnits.Value);
+            var beyond = Math.Max(0, available - item.ReserveUnits);
+            return Evidence.Known((beyond, available - beyond));
         }
-        return projection is null
-            ? Evidence.Unknown<int>($"{character.CharacterName} has not been observed on this client.")
-            : MarketRunPlanner.SpareUnits(projection, key);
+        if (projection is null)
+            return Evidence.Unknown<(int, int)>($"{character.CharacterName} has not been observed on this client.");
+        var spare = MarketRunPlanner.SpareUnits(projection, key);
+        return spare.IsKnown
+            ? Evidence.Known((spare.Value, 0))
+            : Evidence.Unknown<(int, int)>(spare.UnknownReason ?? "This item's stock is unknown.");
     }
 
     private static string ItemName(ListingPlan plan, ListingItemKey key, IReadOnlyList<CharacterMarketRun> runs) =>

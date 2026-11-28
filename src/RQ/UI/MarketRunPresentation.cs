@@ -58,9 +58,10 @@ internal static class MarketRunPresentation
                 var prior = unobserved.GetValueOrDefault(key);
                 unobserved[key] = (prior.Units + a.DesiredUnits, prior.Reason ?? $"{character.CharacterName} has not been observed on this client.");
             }
+        // Only units from beyond a source's reserve lower the craft need; units drawn from a reserve move it to the source.
         var suppliedByItem = multi.SupplyTransfers
             .GroupBy(t => (t.ItemId, t.Quality))
-            .ToDictionary(g => g.Key, g => g.Sum(t => t.Quantity));
+            .ToDictionary(g => g.Key, g => g.Sum(t => t.AboveReserveQuantity));
         var ownItems = owner.Items.ToDictionary(i => (i.ItemId, i.Quality));
         var items = runs.SelectMany(run => run.Items).GroupBy(i => (i.ItemId, i.Quality)).Select(g =>
         {
