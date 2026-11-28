@@ -640,8 +640,13 @@ internal sealed class CourierGame(IDalamudPluginInterface pi, IPlayerState playe
         return (record.GetValueOrDefault(leg)==step,()=>{var latest=submissions.Load();latest[leg]=step; submissions.Save(latest);},
             ()=>{var latest=submissions.Load();if(latest.GetValueOrDefault(leg)==step && latest.Remove(leg))submissions.Save(latest);});
     }
-    public Task<Result<OwnerScope>> SwitchAsync(OwnerScope target, Deadline d)
+    public Task<Result<OwnerScope>> SwitchAsync(OwnerScope target, Deadline d, uint? destinationWorld = null)
     {
+        // Lifestream matches destination names exactly, so the Lumina row name is passed rather than a typed one.
+        var request=destinationWorld is {} worldId && worldId!=target.HomeWorldId &&
+            data.GetExcelSheet<World>().GetRowOrDefault(worldId)?.Name.ToString() is {Length:>0} destination
+            ? new LifestreamLoginRequest(target.CharacterName,target.HomeWorldName){DestinationWorld=destination}
+            : new LifestreamLoginRequest(target.CharacterName,target.HomeWorldName);
         CharacterSwitchOperation? op=null;var idle=new IdleWindow();var marker=Marker("Switch",Step.Value);bool submitted=marker.Already;
         void Save(){marker.Save();submitted=true;}
         void Clear(){marker.Clear();submitted=false;}
@@ -651,8 +656,10 @@ internal sealed class CourierGame(IDalamudPluginInterface pi, IPlayerState playe
         return Poll<OwnerScope>(d,()=>
         {
             if(allowed?.Invoke()==false)return new(CourierOutcome.Cancelled,"SwitchStopped",d.Name);
+            // Retrying needs a logged-in, idle, wrong character: a travel-on-login still on character selection or
+            // mid data-center travel has no position and keeps Lifestream busy, so it never reads as a stalled switch.
             var retry=submitted && !CourierPlanner.Exact(owner(),target) && idle.Ready(this);
-            if (op==null || retry) { op=new(login,new(target.CharacterName,target.HomeWorldName),d.Expires,warn,Save,Clear,submitted && !retry); }
+            if (op==null || retry) { op=new(login,request,d.Expires,warn,Save,Clear,submitted && !retry); }
             // Sampling Lifestream.IsBusy and targetability keeps the switch from being requested while Lifestream or the
             // client is still finishing a login or travel; the operation waits for eligibility to hold before asking.
             OperationResult Tick()=>op.Tick(CharacterSwitchGameState.Observe(client,objects,conditions,false,null,pi),DateTimeOffset.UtcNow);

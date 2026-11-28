@@ -115,7 +115,12 @@ internal interface ICourierTradeForget
 public interface ICharacterSwitchPort
 {
     Task<Result<string>> SwitchRefusalAsync(Deadline deadline);
-    Task<Result<OwnerScope>> SwitchAsync(OwnerScope character, Deadline deadline);
+    /// <summary>
+    /// Switches to <paramref name="character"/>. A <paramref name="destinationWorld"/> other than its home world lets
+    /// Lifestream travel there straight from character selection instead of logging in at home first; the switch
+    /// still succeeds on the exact identity when it lands elsewhere, leaving any remaining travel to the world visit.
+    /// </summary>
+    Task<Result<OwnerScope>> SwitchAsync(OwnerScope character, Deadline deadline, uint? destinationWorld = null);
 }
 public interface IWorldVisitPort
 {
