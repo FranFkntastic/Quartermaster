@@ -17,6 +17,8 @@ public sealed class ListingPlanDraft
     public List<ListingPlanAssignment> BaselineAssignments { get; set; } = [];
     public List<ListingReserveRule> Reserves { get; set; } = [];
     public List<ListingReserveRule> BaselineReserves { get; set; } = [];
+    public List<OwnerScope> SupplySources { get; set; } = [];
+    public List<OwnerScope> BaselineSupplySources { get; set; } = [];
     public IReadOnlyList<ulong> IncompleteListingRetainerIds { get; init; } = [];
 }
 
@@ -161,6 +163,7 @@ public static class ListingPlanCatalog
             UpdatedAtUtc = nowUtc,
             Assignments = source.Assignments.Select(assignment => { var copy = Copy(assignment); copy.Id = Guid.NewGuid(); return copy; }).ToList(),
             Reserves = source.Reserves.Select(reserve => { var copy = Copy(reserve); copy.Id = Guid.NewGuid(); return copy; }).ToList(),
+            SupplySources = CopySupplySources(source.SupplySources),
         };
         state.ListingPlans.Add(plan);
         state.Schema = "gooseworks-quartermaster-state/v5";
@@ -191,7 +194,8 @@ public static class ListingPlanCatalog
     /// <summary>True when any plan's saved retainer name differs from the current roster name for the same ID.</summary>
     public static bool HasStaleRetainerNames(QuartermasterState state, IReadOnlyDictionary<ulong, CachedRetainer> roster) =>
         state.ListingPlans.Any(plan => plan.Owner.HasStableIdentity && plan.Assignments.Any(assignment =>
-            CurrentRetainerName(roster, plan.Owner, assignment.RetainerId) is { } current && current != assignment.RetainerName));
+            CurrentRetainerName(roster, assignment.EffectiveOwner(plan.Owner), assignment.RetainerId) is { } current &&
+            current != assignment.RetainerName));
 
     /// <summary>
     /// Rewrites stale retainer-name snapshots from the current roster, bumping each changed plan's revision.
@@ -205,7 +209,8 @@ public static class ListingPlanCatalog
             var changed = 0;
             foreach (var assignment in plan.Assignments)
             {
-                if (CurrentRetainerName(roster, plan.Owner, assignment.RetainerId) is not { } current || current == assignment.RetainerName)
+                if (CurrentRetainerName(roster, assignment.EffectiveOwner(plan.Owner), assignment.RetainerId) is not { } current ||
+                    current == assignment.RetainerName)
                     continue;
                 assignment.RetainerName = current;
                 changed++;
@@ -252,6 +257,8 @@ public static class ListingPlanCatalog
                 BaselineAssignments = assignments.Select(Copy).ToList(),
                 Reserves = reserves,
                 BaselineReserves = reserves.Select(Copy).ToList(),
+                SupplySources = CopySupplySources(existing.SupplySources),
+                BaselineSupplySources = CopySupplySources(existing.SupplySources),
                 IncompleteListingRetainerIds = incomplete,
             };
         }
@@ -274,6 +281,28 @@ public static class ListingPlanCatalog
         ListingPlanDraft draft,
         Func<uint, int> resolveMaxStack,
         IReadOnlySet<ulong> ownerRetainerIds,
+        DateTime nowUtc) =>
+        Apply(state, owner, draft, (assignments, reserves) => Validate(assignments, reserves, resolveMaxStack, ownerRetainerIds), nowUtc);
+
+    /// <summary>
+    /// <see cref="Apply(QuartermasterState, OwnerScope, ListingPlanDraft, Func{uint, int}, IReadOnlySet{ulong}, DateTime)"/>
+    /// for a plan whose assignments may name retainers of any character on the service account
+    /// (<see cref="Validate(IReadOnlyList{ListingPlanAssignment}, IReadOnlyList{ListingReserveRule}, Func{uint, int}, IReadOnlyDictionary{ulong, CachedRetainer}, OwnerScope)"/>).
+    /// </summary>
+    public static ListingPlan Apply(
+        QuartermasterState state,
+        OwnerScope owner,
+        ListingPlanDraft draft,
+        Func<uint, int> resolveMaxStack,
+        IReadOnlyDictionary<ulong, CachedRetainer> roster,
+        DateTime nowUtc) =>
+        Apply(state, owner, draft, (assignments, reserves) => Validate(assignments, reserves, resolveMaxStack, roster, owner), nowUtc);
+
+    private static ListingPlan Apply(
+        QuartermasterState state,
+        OwnerScope owner,
+        ListingPlanDraft draft,
+        Func<IReadOnlyList<ListingPlanAssignment>, IReadOnlyList<ListingReserveRule>, IReadOnlyList<ListingPlanValidationIssue>> validate,
         DateTime nowUtc)
     {
         if (!owner.HasStableIdentity || !draft.Owner.Matches(owner))
@@ -282,6 +311,7 @@ public static class ListingPlanCatalog
         ListingPlan plan;
         IReadOnlyList<ListingPlanAssignment> candidate;
         IReadOnlyList<ListingReserveRule> candidateReserves;
+        List<OwnerScope> candidateSources;
         var didMerge = false;
         if (draft.IsNew)
         {
@@ -292,6 +322,7 @@ public static class ListingPlanCatalog
             plan = new ListingPlan { Id = draft.PlanId, Owner = owner with { }, Name = draft.Name.Trim() };
             candidate = draft.Assignments.Select(Copy).ToArray();
             candidateReserves = draft.Reserves.Select(Copy).ToArray();
+            candidateSources = CopySupplySources(draft.SupplySources);
         }
         else
         {
@@ -303,6 +334,7 @@ public static class ListingPlanCatalog
                 var conflicts = new List<ListingPlanValidationIssue>();
                 candidate = MergeAssignments(draft.BaselineAssignments, draft.Assignments, plan.Assignments, conflicts);
                 candidateReserves = MergeReserves(draft.BaselineReserves, draft.Reserves, plan.Reserves, conflicts);
+                candidateSources = MergeSupplySources(draft.BaselineSupplySources, draft.SupplySources, plan.SupplySources, plan.Id, conflicts);
                 if (conflicts.Count != 0)
                     throw new ListingPlanConflictException(conflicts, candidate.Select(Copy).ToArray(),
                         plan.Assignments.Select(Copy).ToArray(), plan.Revision,
@@ -312,11 +344,12 @@ public static class ListingPlanCatalog
             {
                 candidate = draft.Assignments.Select(Copy).ToArray();
                 candidateReserves = draft.Reserves.Select(Copy).ToArray();
+                candidateSources = CopySupplySources(draft.SupplySources);
             }
         }
 
-        var issues = Validate(candidate, candidateReserves, resolveMaxStack, ownerRetainerIds);
-        if (issues.Count != 0)
+        var issues = validate(candidate, candidateReserves).Concat(ValidateSupplySources(candidateSources, owner, plan.Id)).ToArray();
+        if (issues.Length != 0)
             throw new ListingPlanValidationException(issues,
                 didMerge ? candidate.Select(Copy).ToArray() : null,
                 didMerge ? plan.Assignments.Select(Copy).ToArray() : null,
@@ -325,6 +358,7 @@ public static class ListingPlanCatalog
                 didMerge ? plan.Reserves.Select(Copy).ToArray() : null);
         plan.Assignments = candidate.Select(Copy).ToList();
         plan.Reserves = candidateReserves.Select(Copy).ToList();
+        plan.SupplySources = candidateSources;
         plan.UpdatedAtUtc = nowUtc;
         if (draft.IsNew)
             state.ListingPlans.Add(plan);
@@ -337,7 +371,34 @@ public static class ListingPlanCatalog
     public static IReadOnlyList<ListingPlanValidationIssue> Validate(
         IReadOnlyList<ListingPlanAssignment> assignments,
         Func<uint, int> resolveMaxStack,
-        IReadOnlySet<ulong> ownerRetainerIds)
+        IReadOnlySet<ulong> ownerRetainerIds) =>
+        Validate(assignments, resolveMaxStack, assignment => ownerRetainerIds.Contains(assignment.RetainerId),
+            "Choose a retainer owned by this character.", planOwner: null);
+
+    /// <summary>
+    /// Validates assignments that may list on any character of the service account: each names a retainer the
+    /// <paramref name="roster"/> currently assigns to the assignment's own character
+    /// (<see cref="ListingPlanAssignment.EffectiveOwner"/>), and one retainer is never claimed for two characters.
+    /// </summary>
+    public static IReadOnlyList<ListingPlanValidationIssue> Validate(
+        IReadOnlyList<ListingPlanAssignment> assignments,
+        IReadOnlyList<ListingReserveRule> reserves,
+        Func<uint, int> resolveMaxStack,
+        IReadOnlyDictionary<ulong, CachedRetainer> roster,
+        OwnerScope planOwner) =>
+        Validate(assignments, resolveMaxStack,
+                assignment => roster.GetValueOrDefault(assignment.RetainerId) is { } retainer && retainer.IsCurrentlyAssigned != false &&
+                              SameCharacter(retainer.Owner, assignment.EffectiveOwner(planOwner)),
+                "Choose a retainer owned by the character it lists on.", planOwner)
+            .Concat(ValidateReserves(reserves, new HashSet<ulong>()))
+            .ToArray();
+
+    private static IReadOnlyList<ListingPlanValidationIssue> Validate(
+        IReadOnlyList<ListingPlanAssignment> assignments,
+        Func<uint, int> resolveMaxStack,
+        Func<ListingPlanAssignment, bool> ownsRetainer,
+        string retainerMessage,
+        OwnerScope? planOwner)
     {
         var issues = new List<ListingPlanValidationIssue>();
         foreach (var duplicate in assignments.GroupBy(assignment => assignment.Id).Where(group => group.Count() > 1))
@@ -348,8 +409,8 @@ public static class ListingPlanCatalog
                 issues.Add(new(assignment.Id, nameof(assignment.ItemId), "Choose an item."));
             if (assignment.Quality == ItemQualityPolicy.Any)
                 issues.Add(new(assignment.Id, nameof(assignment.Quality), "Listing quality must be explicitly NQ or HQ."));
-            if (assignment.RetainerId == 0 || !ownerRetainerIds.Contains(assignment.RetainerId))
-                issues.Add(new(assignment.Id, nameof(assignment.RetainerId), "Choose a retainer owned by this character."));
+            if (assignment.RetainerId == 0 || !ownsRetainer(assignment))
+                issues.Add(new(assignment.Id, nameof(assignment.RetainerId), retainerMessage));
             if (assignment.ListingCount is < 1 or > MarketRunPlanner.ListingCapacity)
                 issues.Add(new(assignment.Id, nameof(assignment.ListingCount), $"Listings must be between 1 and {MarketRunPlanner.ListingCapacity}."));
             var maxStack = assignment.ItemId == 0 ? 1 : Math.Max(1, resolveMaxStack(assignment.ItemId));
@@ -369,6 +430,16 @@ public static class ListingPlanCatalog
             foreach (var assignment in retainer)
                 issues.Add(new(assignment.Id, "RetainerCapacity", message));
         }
+        // A retainer belongs to exactly one character: the same id under two characters is a crossed edit.
+        if (planOwner is not null)
+            foreach (var retainer in assignments.Where(assignment => assignment.Enabled && assignment.RetainerId != 0).GroupBy(assignment => assignment.RetainerId))
+            {
+                var owners = retainer.Select(assignment => assignment.EffectiveOwner(planOwner)).ToArray();
+                if (owners.Skip(1).All(other => SameCharacter(owners[0], other)))
+                    continue;
+                foreach (var assignment in retainer)
+                    issues.Add(new(assignment.Id, nameof(assignment.Character), "This retainer is assigned under more than one character."));
+            }
         return issues;
     }
 
@@ -500,6 +571,7 @@ public static class ListingPlanCatalog
         Quality = source.Quality,
         RetainerId = source.RetainerId,
         RetainerName = source.RetainerName,
+        Character = source.Character is { } character ? character with { } : null,
         ListingCount = source.ListingCount,
         QuantityPerListing = source.QuantityPerListing,
         UnitPrice = source.UnitPrice,
@@ -617,6 +689,7 @@ public static class ListingPlanCatalog
         result.ItemName = Merge(original.ItemName, edited.ItemName, canonical.ItemName, id, nameof(result.ItemName), conflicts);
         result.Quality = Merge(original.Quality, edited.Quality, canonical.Quality, id, nameof(result.Quality), conflicts);
         result.RetainerId = Merge(original.RetainerId, edited.RetainerId, canonical.RetainerId, id, nameof(result.RetainerId), conflicts);
+        result.Character = Merge(original.Character, edited.Character, canonical.Character, id, nameof(result.Character), conflicts);
         // The name is a display snapshot of the retainer ID, never an edit of its own: it follows whichever ID won,
         // preferring the canonical (roster-refreshed) name for the same ID so a rename never conflicts a draft.
         result.RetainerName = result.RetainerId == canonical.RetainerId && !string.IsNullOrWhiteSpace(canonical.RetainerName)
@@ -650,7 +723,119 @@ public static class ListingPlanCatalog
     public static bool AssignmentEquals(ListingPlanAssignment left, ListingPlanAssignment right) =>
         left.Id == right.Id && left.ItemId == right.ItemId && left.ItemName == right.ItemName &&
         left.Quality == right.Quality && left.RetainerId == right.RetainerId &&
-        left.RetainerName == right.RetainerName && left.ListingCount == right.ListingCount &&
+        left.RetainerName == right.RetainerName && Equals(left.Character, right.Character) &&
+        left.ListingCount == right.ListingCount &&
         left.QuantityPerListing == right.QuantityPerListing && left.UnitPrice == right.UnitPrice &&
         left.Enabled == right.Enabled;
+
+    /// <summary>
+    /// One character for listing: by content id when both carry one (a world transfer keeps it), else by name and world.
+    /// </summary>
+    public static bool SameCharacter(OwnerScope left, OwnerScope right) => PlacementHome.SameCharacter(left, right);
+
+    /// <summary>
+    /// The characters a plan lists on, each once: the plan owner first when any enabled assignment lists on it, then the
+    /// others in the order their first enabled assignment appears. A plan with no enabled assignment lists on its owner.
+    /// </summary>
+    public static IReadOnlyList<OwnerScope> ParticipatingCharacters(ListingPlan plan)
+    {
+        var characters = new List<OwnerScope>();
+        foreach (var assignment in plan.Assignments.Where(assignment => assignment.Enabled))
+        {
+            var character = assignment.EffectiveOwner(plan.Owner);
+            if (!characters.Any(known => SameCharacter(known, character)))
+                characters.Add(character);
+        }
+        var ownerIndex = characters.FindIndex(character => SameCharacter(character, plan.Owner));
+        if (ownerIndex > 0)
+        {
+            var owner = characters[ownerIndex];
+            characters.RemoveAt(ownerIndex);
+            characters.Insert(0, owner);
+        }
+        return characters.Count == 0 ? [plan.Owner] : characters;
+    }
+
+    /// <summary>True when any enabled assignment lists on a character other than the plan owner.</summary>
+    public static bool IsMultiCharacter(ListingPlan plan) =>
+        plan.Assignments.Any(assignment => assignment.Enabled && !SameCharacter(assignment.EffectiveOwner(plan.Owner), plan.Owner));
+
+    /// <summary>
+    /// The slice of <paramref name="plan"/> that lists on <paramref name="character"/>, as a plan owned by that character
+    /// with the same id and revision: its assignments (enabled or not) and, on the plan owner only, the reserves. Every
+    /// single-character planner and executor runs unchanged on this slice; nothing outside the plan is ever added.
+    /// </summary>
+    public static ListingPlan ForCharacter(ListingPlan plan, OwnerScope character)
+    {
+        var isOwner = SameCharacter(character, plan.Owner);
+        return new ListingPlan
+        {
+            Id = plan.Id,
+            Revision = plan.Revision,
+            Owner = isOwner ? plan.Owner with { } : character with { },
+            Name = plan.Name,
+            UpdatedAtUtc = plan.UpdatedAtUtc,
+            Assignments = plan.Assignments.Where(assignment => SameCharacter(assignment.EffectiveOwner(plan.Owner), character))
+                .Select(Copy).ToList(),
+            Reserves = isOwner ? plan.Reserves.Select(Copy).ToList() : [],
+        };
+    }
+
+    /// <summary>
+    /// Sets one item's unit price on every assignment of it at that quality, whichever character lists it, so two
+    /// characters of one plan never drift apart on the same board. A row can still be given its own price afterwards.
+    /// Returns the number of assignments whose price changed.
+    /// </summary>
+    public static int SetItemPrice(IEnumerable<ListingPlanAssignment> assignments, uint itemId, ItemQualityPolicy quality, int unitPrice)
+    {
+        var changed = 0;
+        foreach (var assignment in assignments.Where(assignment => assignment.ItemId == itemId && assignment.Quality == quality))
+        {
+            if (assignment.UnitPrice == unitPrice)
+                continue;
+            assignment.UnitPrice = unitPrice;
+            changed++;
+        }
+        return changed;
+    }
+
+    /// <inheritdoc cref="SetItemPrice(IEnumerable{ListingPlanAssignment}, uint, ItemQualityPolicy, int)"/>
+    public static int SetItemPrice(ListingPlanDraft draft, uint itemId, ItemQualityPolicy quality, int unitPrice) =>
+        SetItemPrice(draft.Assignments, itemId, quality, unitPrice);
+
+    /// <summary>Why the plan's supply sources are unusable: each must be an identified character, listed once.</summary>
+    public static IReadOnlyList<ListingPlanValidationIssue> ValidateSupplySources(IReadOnlyList<OwnerScope> sources, OwnerScope planOwner, Guid planId)
+    {
+        var issues = new List<ListingPlanValidationIssue>();
+        if (sources.Any(source => source is not { HasStableIdentity: true }))
+            issues.Add(new(planId, nameof(ListingPlan.SupplySources), "Every supply source must name a character by content id and home world."));
+        for (var index = 1; index < sources.Count; index++)
+            if (sources.Take(index).Any(earlier => SameCharacter(earlier, sources[index])))
+            {
+                issues.Add(new(planId, nameof(ListingPlan.SupplySources), $"{sources[index].CharacterName} is listed as a supply source more than once."));
+                break;
+            }
+        return issues;
+    }
+
+    private static List<OwnerScope> CopySupplySources(IEnumerable<OwnerScope>? sources) =>
+        (sources ?? []).Select(source => source with { }).ToList();
+
+    private static bool SameSupplySources(IReadOnlyList<OwnerScope> left, IReadOnlyList<OwnerScope> right) =>
+        left.Count == right.Count && left.Zip(right).All(pair => pair.First == pair.Second);
+
+    /// <summary>The supply source list merges as one value: the side that changed it wins, both changing it differently conflicts.</summary>
+    private static List<OwnerScope> MergeSupplySources(
+        IReadOnlyList<OwnerScope> baseline,
+        IReadOnlyList<OwnerScope> draft,
+        IReadOnlyList<OwnerScope> current,
+        Guid planId,
+        List<ListingPlanValidationIssue> conflicts)
+    {
+        if (SameSupplySources(draft, baseline))
+            return CopySupplySources(current);
+        if (!SameSupplySources(current, baseline) && !SameSupplySources(draft, current))
+            conflicts.Add(new(planId, nameof(ListingPlan.SupplySources), "Supply sources changed in both revisions."));
+        return CopySupplySources(draft);
+    }
 }
