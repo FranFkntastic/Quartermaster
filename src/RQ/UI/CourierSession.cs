@@ -243,6 +243,7 @@ public sealed class CourierSession
     internal IEnumerable<OwnerScope> Browsable(QuartermasterRuntimeSnapshot runtime) =>
         Characters(runtime).Where(owner => !owner.Matches(runtime.Owner) && !IsCarrier(runtime, owner) && Stock(runtime, owner) is not null);
 
+    private readonly object stockGate = new();
     private (long Revision, Dictionary<ulong, BrowserProjection?> Projections)? stock;
 
     /// <summary>
@@ -253,19 +254,22 @@ public sealed class CourierSession
     {
         if (character.LocalContentId is not { } id)
             return null;
-        if (stock is not { } cache || cache.Revision != runtime.PlanningRevision)
-            stock = cache = (runtime.PlanningRevision, []);
-        if (cache.Projections.TryGetValue(id, out var hit))
-            return hit;
-        var capture = cachedBags(character);
-        var bags = PlayerBagNames.All(name => capture.ObservedSources.Contains(name, StringComparer.Ordinal))
-            ? capture.Bags.Where(bag => PlayerBagNames.Contains(bag.BagName, StringComparer.Ordinal)).ToArray()
-            : [];
-        var observed = bags.Length > 0 || Retainers(runtime, character).Any(retainer =>
-            RetainerPageNames.All(name => retainer.ObservedSources.Contains(name, StringComparer.Ordinal)));
-        var projection = observed ? BrowserProjectionBuilder.Build(bags, runtime.Retainers, character, metadata) : null;
-        cache.Projections[id] = projection;
-        return projection;
+        lock (stockGate)
+        {
+            if (stock is not { } cache || cache.Revision != runtime.PlanningRevision)
+                stock = cache = (runtime.PlanningRevision, []);
+            if (cache.Projections.TryGetValue(id, out var hit))
+                return hit;
+            var capture = cachedBags(character);
+            var bags = PlayerBagNames.All(name => capture.ObservedSources.Contains(name, StringComparer.Ordinal))
+                ? capture.Bags.Where(bag => PlayerBagNames.Contains(bag.BagName, StringComparer.Ordinal)).ToArray()
+                : [];
+            var observed = bags.Length > 0 || Retainers(runtime, character).Any(retainer =>
+                RetainerPageNames.All(name => retainer.ObservedSources.Contains(name, StringComparer.Ordinal)));
+            var projection = observed ? BrowserProjectionBuilder.Build(bags, runtime.Retainers, character, metadata) : null;
+            cache.Projections[id] = projection;
+            return projection;
+        }
     }
 
     private (long Revision, BrowserProjection Browser, IReadOnlyList<ExternalCharacter> External, AccountStockProjection Projection)? account;

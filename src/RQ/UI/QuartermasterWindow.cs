@@ -69,9 +69,10 @@ public sealed class QuartermasterWindow : Window
         listingWorkspace.Market = new(client, config, save, listingSession);
 
     internal void SetMarketRunExecutor(MarketRunExecutor executor, MarketRunHistoryWindow history,
-        RQ.Interop.ComplicatedMarketBoardItemClient itemClient)
+        RQ.Interop.ComplicatedMarketBoardItemClient itemClient, MultiCharacterMarketRunExecutor? multiCharacterRuns = null)
     {
         marketRunPane.Executor = executor;
+        marketRunPane.MultiCharacterRuns = multiCharacterRuns;
         marketRunPane.History = history;
         listingWorkspace.ItemClient = itemClient;
     }
@@ -190,7 +191,8 @@ public sealed class QuartermasterWindow : Window
             retainerRefresh,
             marketRunPane,
             log,
-            () => runtimeSnapshots.Current);
+            () => runtimeSnapshots.Current,
+            courier);
         transferReviewDialog = transferReview = new(
             () => runtimeSnapshots.Current,
             transferPlanWorkspace.ResolveProjection,

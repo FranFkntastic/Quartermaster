@@ -25,29 +25,51 @@ internal sealed record ListingPlanRowView(ListingPlanAssignment Assignment, List
 internal sealed record ListingObservedGroupView(ListingMatchKind Kind, Guid? AssignmentId, uint ItemId,
     string ItemName, ItemQualityPolicy Quality, int Quantity, FieldEvidence<decimal> UnitPrice,
     IReadOnlyList<ListingRow> Listings, ListingStateView State);
+/// <summary>
+/// One retainer of the plan. <see cref="Character"/> is null for the plan owner's own retainers and names the character
+/// for a retainer of another character the plan lists on.
+/// </summary>
 internal sealed record ListingRetainerRow(ulong RetainerId, string RetainerName, bool Available,
     bool ListingsObserved, IReadOnlyList<ListingSlotView> Slots, int PlannedSlots, int UnplannedSlots,
     ListingStateView State, IReadOnlyList<ListingPlanRowView> PlanRows,
-    IReadOnlyList<ListingObservedGroupView> ObservedGroups);
+    IReadOnlyList<ListingObservedGroupView> ObservedGroups, OwnerScope? Character = null)
+{
+    /// <summary>"Character · Retainer" for another character's retainer; the plain retainer name for the owner's.</summary>
+    public string Label => Character is { } character ? $"{character.CharacterName} · {RetainerName}" : RetainerName;
+}
 
 internal static class ListingRetainerProjection
 {
     public static bool Complete(ListingPlanAssignment a) => a.ListingCount > 0 && a.QuantityPerListing > 0 && a.UnitPrice > 0;
     public static ItemQualityPolicy Quality(ListingRow row) => row.Quality == FfxivItemQuality.HQ ? ItemQualityPolicy.HqOnly : ItemQualityPolicy.NqOnly;
 
+    /// <summary>
+    /// The plan's retainer rows on one character: the plan owner when <paramref name="character"/> is null, else that
+    /// other character, whose <paramref name="browser"/> is its own last observed projection and whose
+    /// <paramref name="roster"/> adds its retainers that projection has not observed. Only the assignments that list on
+    /// the character are projected, so a plan that lists only on its owner projects exactly as before.
+    /// </summary>
     public static IReadOnlyList<ListingRetainerRow> Build(ListingPlanDraft draft, BrowserProjection browser,
         IReadOnlySet<ulong> currentRetainerIds, Func<uint, bool?> listability,
-        IReadOnlySet<uint>? savedDemandItemIds = null)
+        IReadOnlySet<uint>? savedDemandItemIds = null, OwnerScope? character = null, IReadOnlyList<CachedRetainer>? roster = null)
     {
+        var listsOn = character ?? draft.Owner;
+        var mine = draft.Assignments.Where(a => ListingPlanCatalog.SameCharacter(a.EffectiveOwner(draft.Owner), listsOn)).ToList();
+        if (character is not null || mine.Count != draft.Assignments.Count)
+            draft = new ListingPlanDraft { PlanId = draft.PlanId, Owner = listsOn, Name = draft.Name, Assignments = mine };
         var scopes = browser.Scopes.Where(s => s.Kind == BrowserScopeKind.Retainer && s.RetainerId.HasValue).ToList();
         var known = scopes.Select(s => s.RetainerId!.Value).ToHashSet();
+        foreach (var r in roster ?? [])
+            if (known.Add(r.RetainerId)) scopes.Add(new(BrowserScope.RetainerKey(r.RetainerId), r.RetainerName, BrowserScopeKind.Retainer, r.RetainerId));
         foreach (var a in draft.Assignments)
             if (known.Add(a.RetainerId)) scopes.Add(new(BrowserScope.RetainerKey(a.RetainerId), a.RetainerName, BrowserScopeKind.Retainer, a.RetainerId));
         var destinations = browser.Items.Select(i => i.ItemId).Concat(savedDemandItemIds ?? new HashSet<uint>()).ToHashSet();
         var rows = scopes.Select(scope => BuildRetainer(draft, browser, scope, currentRetainerIds.Contains(scope.RetainerId!.Value),
             listability, destinations)).ToArray();
         ApplySharedCoverage(rows, draft, browser, currentRetainerIds, listability);
-        return rows;
+        if (character is null) return rows;
+        var label = character with { };
+        return rows.Select(row => row with { Character = label }).ToArray();
     }
 
     private static void ApplySharedCoverage(ListingRetainerRow[] rows, ListingPlanDraft draft, BrowserProjection browser,

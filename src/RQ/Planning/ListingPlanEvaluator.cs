@@ -134,6 +134,7 @@ public static class ListingPlanEvaluator
             .Distinct()
             .Select(listingPlanId => ListingPlanCatalog.FindPlan(state, owner, listingPlanId))
             .Where(plan => plan is not null)
+            .Select(plan => ListingPlanCatalog.ForCharacter(plan!, owner))
             .SelectMany(plan => Contributions(state, stowagePlanId, Evaluate(plan, projection)))
             .ToArray();
 

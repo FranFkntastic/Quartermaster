@@ -66,9 +66,13 @@ internal sealed class ListingPlanDraftSession(
         // edits join that plan rather than colliding with it.
         var local = Draft.Assignments.Select(ListingPlanCatalog.Copy).ToArray();
         var localReserves = Draft.Reserves.Select(ListingPlanCatalog.Copy).ToArray();
+        var localSources = Draft.SupplySources.Select(source => source with { }).ToArray();
         Draft = ListingPlanCatalog.Draft(document, owner, plan.Id, browser);
         Draft.Assignments.AddRange(local);
         Draft.Reserves.AddRange(localReserves);
+        foreach (var source in localSources)
+            if (!Draft.SupplySources.Any(known => ListingPlanCatalog.SameCharacter(known, source)))
+                Draft.SupplySources.Add(source);
         MergedElsewhere = true;
         Changed();
     }
@@ -89,14 +93,20 @@ internal sealed class ListingPlanDraftSession(
         var current = Draft.Assignments.ToDictionary(a => a.Id);
         var baselineReserves = Draft.BaselineReserves.ToDictionary(r => r.Id);
         var currentReserves = Draft.Reserves.ToDictionary(r => r.Id);
-        return baseline.Keys.Union(current.Keys).Where(id =>
+        var changed = baseline.Keys.Union(current.Keys).Where(id =>
             !baseline.TryGetValue(id, out var before) || !current.TryGetValue(id, out var after) ||
             !ListingPlanCatalog.AssignmentEquals(before, after))
             .Concat(baselineReserves.Keys.Union(currentReserves.Keys).Where(id =>
                 !baselineReserves.TryGetValue(id, out var before) || !currentReserves.TryGetValue(id, out var after) ||
                 !ListingPlanCatalog.ReserveEquals(before, after)))
             .ToHashSet();
+        // The supply source list is one plan-level value: a change to it is one pending change, keyed by the plan.
+        if (!SameSources(Draft.SupplySources, Draft.BaselineSupplySources)) changed.Add(Draft.PlanId);
+        return changed;
     }
+
+    private static bool SameSources(IReadOnlyList<OwnerScope> left, IReadOnlyList<OwnerScope> right) =>
+        left.Count == right.Count && left.Zip(right).All(pair => pair.First == pair.Second);
 
     private void Changed()
     {
@@ -111,22 +121,31 @@ internal sealed class ListingPlanDraftSession(
             .Where(a => ids.Contains(a.Id)).Select(a => a.RetainerId).ToHashSet();
     }
 
-    public IReadOnlySet<ulong> CurrentRetainerIds(QuartermasterRuntimeSnapshot runtime) => runtime.Retainers.Values
-        .Where(r => r.Owner.Matches(runtime.Owner) && r.IsCurrentlyAssigned is not false)
+    public IReadOnlySet<ulong> CurrentRetainerIds(QuartermasterRuntimeSnapshot runtime) => RetainerIds(runtime, runtime.Owner);
+
+    /// <summary>The retainers the account roster currently assigns to <paramref name="character"/>.</summary>
+    public static IReadOnlySet<ulong> RetainerIds(QuartermasterRuntimeSnapshot runtime, OwnerScope character) => runtime.Retainers.Values
+        .Where(r => r.Owner.Matches(character) && r.IsCurrentlyAssigned is not false)
         .Select(r => r.RetainerId).ToHashSet();
+
+    /// <summary>Whether the roster currently assigns the assignment's retainer to the character it lists on.</summary>
+    private static bool RetainerAvailable(QuartermasterRuntimeSnapshot runtime, ListingPlanAssignment assignment) =>
+        runtime.Retainers.GetValueOrDefault(assignment.RetainerId) is { } retainer && retainer.IsCurrentlyAssigned is not false &&
+        ListingPlanCatalog.SameCharacter(retainer.Owner, assignment.EffectiveOwner(runtime.Owner));
 
     public IReadOnlyList<ListingPlanValidationIssue> Issues(QuartermasterRuntimeSnapshot runtime)
     {
         if (issueKey == (Version, runtime.Revision)) return issues;
         issueKey = (Version, runtime.Revision);
         return issues = Draft is null ? [] : ListingPlanCatalog.Validate(Draft.Assignments, Draft.Reserves,
-            id => MaxStack(runtime.Browser, id), CurrentRetainerIds(runtime));
+                id => MaxStack(runtime.Browser, id), runtime.Retainers, runtime.Owner)
+            .Concat(ListingPlanCatalog.ValidateSupplySources(Draft.SupplySources, runtime.Owner, Draft.PlanId))
+            .ToArray();
     }
 
     public string SaveBlockedTooltip(QuartermasterRuntimeSnapshot runtime)
     {
         var result = new List<string>();
-        var current = CurrentRetainerIds(runtime);
         var validation = Issues(runtime);
         var order = runtime.Browser.Scopes.Where(s => s.RetainerId.HasValue).Select((s, i) => (s.RetainerId!.Value, i)).ToDictionary(x => x.Value, x => x.i);
         foreach (var a in (Draft?.Assignments ?? []).OrderBy(a => order.GetValueOrDefault(a.RetainerId, int.MaxValue)))
@@ -134,11 +153,13 @@ internal sealed class ListingPlanDraftSession(
             var own = validation.Where(i => i.AssignmentId == a.Id && i.Field != "RetainerCapacity").ToArray();
             if (own.Length == 0) continue;
             var fields = new List<string>();
-            if (!current.Contains(a.RetainerId)) fields.Add("retainer unavailable");
+            if (!RetainerAvailable(runtime, a)) fields.Add("retainer unavailable");
             if (a.ListingCount == 0) fields.Add("listings");
             if (a.QuantityPerListing == 0) fields.Add("quantity");
             if (a.UnitPrice == 0) fields.Add("price");
-            result.Add($"{a.RetainerName} · {a.ItemName} ({(fields.Count > 0 ? string.Join(", ", fields) : string.Join(", ", own.Select(i => i.Message)))})");
+            var retainer = a.Character is { } character && !ListingPlanCatalog.SameCharacter(character, runtime.Owner)
+                ? $"{character.CharacterName} · {a.RetainerName}" : a.RetainerName;
+            result.Add($"{retainer} · {a.ItemName} ({(fields.Count > 0 ? string.Join(", ", fields) : string.Join(", ", own.Select(i => i.Message)))})");
         }
         foreach (var group in (Draft?.Assignments ?? []).Where(a => a.Enabled).GroupBy(a => a.RetainerId).Where(g => g.Sum(a => a.ListingCount) > MarketRunPlanner.ListingCapacity))
             result.Add($"{group.First().RetainerName} ({group.Sum(a => a.ListingCount):N0} / {MarketRunPlanner.ListingCapacity} planned listings)");
@@ -147,6 +168,8 @@ internal sealed class ListingPlanDraftSession(
             var own = validation.Where(i => i.AssignmentId == r.Id).Select(i => i.Message).Distinct().ToArray();
             if (own.Length > 0) result.Add($"{r.ItemName} reserve ({string.Join(", ", own)})");
         }
+        if (Draft is { } draft && validation.FirstOrDefault(i => i.AssignmentId == draft.PlanId) is { } sources)
+            result.Add($"Supply sources ({sources.Message})");
         return string.Join("; ", result.Take(6)) + (result.Count > 6 ? $"; +{result.Count - 6} more" : "");
     }
 
@@ -164,7 +187,7 @@ internal sealed class ListingPlanDraftSession(
     /// exceed the retainer's listing capacity.
     /// </summary>
     public IReadOnlyList<ListingSlotKey>? RewriteSlots(ulong retainerId, string retainerName,
-        IReadOnlyList<(ListingSlotKey Key, ListingSlotPlan? Plan)> rewrites)
+        IReadOnlyList<(ListingSlotKey Key, ListingSlotPlan? Plan)> rewrites, OwnerScope? character = null)
     {
         if (Draft is null || rewrites.Count == 0) return null;
         var targets = rewrites.GroupBy(r => r.Key).ToDictionary(g => g.Key, g => g.Last().Plan);
@@ -224,6 +247,8 @@ internal sealed class ListingPlanDraftSession(
             rebuilt.Add(new ListingPlanAssignment
             {
                 Id = id, RetainerId = retainerId, RetainerName = originals.GetValueOrDefault(id)?.RetainerName ?? retainerName,
+                // A rewrite never moves a retainer to another character: kept from the assignment, else the row's.
+                Character = originals.GetValueOrDefault(id)?.Character is { } kept ? kept with { } : character is null ? null : character with { },
                 ItemId = plan.ItemId, ItemName = plan.ItemName, Quality = plan.Quality, ListingCount = group.Count(),
                 QuantityPerListing = plan.Units, UnitPrice = plan.Price, Enabled = plan.Enabled,
             });
@@ -279,6 +304,39 @@ internal sealed class ListingPlanDraftSession(
                 Price = l.UnitPrice.IsKnown ? l.UnitPrice.Value : 0 })
             .Select(g => ListingPlanCatalog.AssignmentFromListings(g.ToArray())).ToArray();
 
+    /// <summary>
+    /// Sets one item's unit price on every assignment of it at that quality across every character of the plan, so the
+    /// characters never drift apart on one board. A slot's own price edit still changes only that slot.
+    /// </summary>
+    public void SetItemUnitPrice(uint itemId, ItemQualityPolicy quality, int unitPrice)
+    {
+        if (Draft is null || unitPrice <= 0) return;
+        if (ListingPlanCatalog.SetItemPrice(Draft, itemId, quality, Math.Min(unitPrice, ListingPlanInput.MaxUnitPrice)) > 0) Changed();
+    }
+
+    /// <summary>Replaces the plan's supply source characters (in preference order); the owner is never its own source.</summary>
+    public void SetSupplySources(IEnumerable<OwnerScope> sources)
+    {
+        if (Draft is null) return;
+        var next = new List<OwnerScope>();
+        foreach (var source in sources)
+            if (source is { HasStableIdentity: true } && !ListingPlanCatalog.SameCharacter(source, Draft.Owner) &&
+                !next.Any(known => ListingPlanCatalog.SameCharacter(known, source)))
+                next.Add(source with { });
+        if (SameSources(next, Draft.SupplySources)) return;
+        Draft.SupplySources = next;
+        Changed();
+    }
+
+    /// <summary>Adds <paramref name="character"/> as the last supply source, or removes it when it already is one.</summary>
+    public void ToggleSupplySource(OwnerScope character)
+    {
+        if (Draft is null) return;
+        SetSupplySources(Draft.SupplySources.Any(source => ListingPlanCatalog.SameCharacter(source, character))
+            ? Draft.SupplySources.Where(source => !ListingPlanCatalog.SameCharacter(source, character)).ToArray()
+            : Draft.SupplySources.Append(character).ToArray());
+    }
+
     public ListingReserveRule AddReserve(uint itemId, string itemName, ItemQualityPolicy quality)
     {
         if (Draft is null)
@@ -321,18 +379,18 @@ internal sealed class ListingPlanDraftSession(
         {
             BeforeSaveMutate?.Invoke();
             var saved = state.Mutate(StateChangeKind.Listings, document => ListingPlanCatalog.Apply(document, runtime.Owner, Draft,
-                id => MaxStack(runtime.Browser, id), CurrentRetainerIds(runtime), DateTime.UtcNow).Id);
+                id => MaxStack(runtime.Browser, id), runtime.Retainers, DateTime.UtcNow).Id);
             selection.SelectedListingPlanId = saved;
             Reset(state.Snapshot(), runtime.Owner, runtime.Browser);
         }
         catch (ListingPlanConflictException ex)
         {
-            Rebase(ex.RebasedAssignments, ex.CanonicalAssignments, ex.RebasedReserves, ex.CanonicalReserves, ex.CanonicalRevision);
+            Rebase(runtime.Owner, ex.RebasedAssignments, ex.CanonicalAssignments, ex.RebasedReserves, ex.CanonicalReserves, ex.CanonicalRevision);
             ConflictCount = ex.Conflicts.Count;
         }
         catch (ListingPlanValidationException ex) when (ex.Candidate is not null && ex.CanonicalAssignments is not null)
         {
-            Rebase(ex.Candidate, ex.CanonicalAssignments, ex.CandidateReserves ?? [], ex.CanonicalReserves ?? [], ex.CanonicalRevision);
+            Rebase(runtime.Owner, ex.Candidate, ex.CanonicalAssignments, ex.CandidateReserves ?? [], ex.CanonicalReserves ?? [], ex.CanonicalRevision);
             MergedElsewhere = true;
         }
         catch (InvalidOperationException ex)
@@ -453,6 +511,7 @@ internal sealed class ListingPlanDraftSession(
             IncompleteListingRetainerIds = draft.IncompleteListingRetainerIds,
             Assignments = draft.Assignments, BaselineAssignments = [],
             Reserves = draft.Reserves, BaselineReserves = [],
+            SupplySources = draft.SupplySources, BaselineSupplySources = [],
         };
         Changed();
         return null;
@@ -511,9 +570,15 @@ internal sealed class ListingPlanDraftSession(
         return true;
     }
 
-    private void Rebase(IReadOnlyList<ListingPlanAssignment> assignments, IReadOnlyList<ListingPlanAssignment> baseline,
+    private void Rebase(OwnerScope owner, IReadOnlyList<ListingPlanAssignment> assignments, IReadOnlyList<ListingPlanAssignment> baseline,
         IReadOnlyList<ListingReserveRule> reserves, IReadOnlyList<ListingReserveRule> baselineReserves, long revision)
     {
+        // Supply sources rebase as one value: the canonical list becomes the baseline and an unsaved edit of them stays
+        // pending on top of it, never silently dropped.
+        var planId = Draft!.PlanId;
+        var canonicalSources = state.Read(document => ListingPlanCatalog.FindPlan(document, owner, planId)?.SupplySources
+            .Select(source => source with { }).ToList()) ?? [];
+        var sources = SameSources(Draft.SupplySources, Draft.BaselineSupplySources) ? canonicalSources : Draft.SupplySources;
         Draft = new ListingPlanDraft
         {
             PlanId = Draft!.PlanId, Owner = Draft.Owner, IsNew = Draft.IsNew, Name = Draft.Name,
@@ -522,6 +587,8 @@ internal sealed class ListingPlanDraftSession(
             BaselineAssignments = baseline.Select(ListingPlanCatalog.Copy).ToList(),
             Reserves = reserves.Select(ListingPlanCatalog.Copy).ToList(),
             BaselineReserves = baselineReserves.Select(ListingPlanCatalog.Copy).ToList(),
+            SupplySources = sources.Select(source => source with { }).ToList(),
+            BaselineSupplySources = canonicalSources.Select(source => source with { }).ToList(),
             SourceRevision = revision,
         };
         Changed();

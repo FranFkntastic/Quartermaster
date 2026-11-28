@@ -263,6 +263,13 @@ public sealed class ListingPlan : IJsonOnDeserialized
     public string Name { get; set; } = "Default";
     public List<ListingPlanAssignment> Assignments { get; set; } = [];
     public List<ListingReserveRule> Reserves { get; set; } = [];
+    /// <summary>
+    /// Other characters of the service account whose spare stock of this plan's items may be couriered to a short
+    /// participating character before its listing pass, in preference order. Plans written before multi-character
+    /// listing load with none.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public List<OwnerScope> SupplySources { get; set; } = [];
     public DateTime UpdatedAtUtc { get; set; }
 
     /// <summary>Rules written before ranked cross-character homes are read once into <see cref="ListingReserveRule.Homes"/>.</summary>
@@ -417,6 +424,12 @@ public sealed class ListingPlanAssignment
     public ItemQualityPolicy Quality { get; set; } = ItemQualityPolicy.NqOnly;
     public ulong RetainerId { get; set; }
     public string RetainerName { get; set; } = string.Empty;
+    /// <summary>
+    /// The character whose retainer <see cref="RetainerId"/> is. Null (every plan written before multi-character
+    /// listing) means the plan owner; see <see cref="EffectiveOwner"/>.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public OwnerScope? Character { get; set; }
     public int ListingCount { get; set; } = 1;
     public int QuantityPerListing { get; set; } = 1;
     public int UnitPrice { get; set; }
@@ -428,6 +441,9 @@ public sealed class ListingPlanAssignment
         : ListingCount > int.MaxValue / QuantityPerListing
             ? int.MaxValue
             : ListingCount * QuantityPerListing;
+
+    /// <summary>The character this assignment lists on: <see cref="Character"/> when it is identified, else the plan owner.</summary>
+    public OwnerScope EffectiveOwner(OwnerScope planOwner) => Character is { HasStableIdentity: true } character ? character : planOwner;
 }
 
 public sealed class TransferPlanListingLink

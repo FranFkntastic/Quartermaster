@@ -419,7 +419,7 @@ public static class MarketRunPlanner
 
     // Same accessible stock ListingPlanEvaluator counts: player bags plus retainer inventories
     // (listed stock is excluded because listings are not inventory stacks).
-    private static FieldEvidence<int> SpareUnits(BrowserProjection projection, ListingItemKey key)
+    internal static FieldEvidence<int> SpareUnits(BrowserProjection projection, ListingItemKey key)
     {
         if (!projection.RetainerInventoryCompleteByScope.GetValueOrDefault(BrowserScope.AllKey))
             return Evidence.Unknown<int>("Retainer inventory has not been observed for every retainer.");

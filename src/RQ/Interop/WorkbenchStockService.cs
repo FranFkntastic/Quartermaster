@@ -254,7 +254,7 @@ public sealed partial class WorkbenchStockService
         var planReserves = (plan?.Reserves ?? []).Where(reserve => reserve.Enabled && reserve.ItemId > 0)
             .GroupBy(reserve => (reserve.ItemId, reserve.Quality)).ToDictionary(group => group.Key, group => group.First());
         MarketRunEvaluation? evaluation = null;
-        try { evaluation = plan is null ? null : MarketRunPlanner.Evaluate(plan, current.Browser); }
+        try { evaluation = plan is null ? null : MarketRunPlanner.Evaluate(ListingPlanCatalog.ForCharacter(plan, owner), current.Browser); }
         catch (Exception exception) { warn?.Invoke($"Quartermaster could not count reserve stock: {exception.Message}"); }
         var json = JsonSerializer.Serialize(new
         {

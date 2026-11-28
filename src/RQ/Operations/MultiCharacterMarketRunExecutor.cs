@@ -1,0 +1,646 @@
+using System.Collections.Immutable;
+using RQ.Automation;
+using RQ.Courier;
+using RQ.Domain;
+using RQ.Inventory;
+using RQ.Persistence;
+using RQ.Planning;
+using RQ.Runtime;
+using RQ.UI;
+
+namespace RQ.Operations;
+
+public enum MultiCharacterRunPhase { Idle, Supply, Switching, Listing, Returning }
+
+/// <summary>One participating character's market run inside a multi-character run.</summary>
+public sealed class CharacterMarketRunOutcome
+{
+    public OwnerScope Character { get; set; } = new();
+    public string CharacterName { get; set; } = string.Empty;
+    /// <summary>
+    /// Pending, Running, Completed, NothingToDo, Failed (nothing mutated: stock unobserved or the run never started),
+    /// NotRun (an earlier phase ended the run), or a market run's own end state (Stopped, Cancelled, Interrupted).
+    /// </summary>
+    public string State { get; set; } = "Pending";
+    public int Listed { get; set; }
+    public int Repriced { get; set; }
+    public int StillShort { get; set; }
+    public string Reason { get; set; } = string.Empty;
+    /// <summary>The <see cref="MarketRunRecord.Id"/> of this character's run, in Market run history.</summary>
+    public Guid? MarketRunId { get; set; }
+}
+
+/// <summary>
+/// The orchestration record of one multi-character run: the supply leg's courier run and each character's market run.
+/// Custody belongs to the courier journal and mutations to each market run's own record; this only says how far the
+/// phases got, so nothing here ever blocks Clear.
+/// </summary>
+public sealed class MultiCharacterMarketRunRecord
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid PlanId { get; set; }
+    public long PlanRevision { get; set; }
+    public string PlanName { get; set; } = string.Empty;
+    public OwnerScope Start { get; set; } = new();
+    public bool ReorganizeRetainers { get; set; }
+    public DateTime? StartedAtUtc { get; set; }
+    public DateTime? FinishedAtUtc { get; set; }
+    /// <summary>Running, Completed, Failed, Stopped, Cancelled, Refused, or Interrupted (a reload during the run).</summary>
+    public string State { get; set; } = "Running";
+    public MultiCharacterRunPhase Phase { get; set; } = MultiCharacterRunPhase.Idle;
+    public string Reason { get; set; } = string.Empty;
+    /// <summary>Units the planner meant the supply leg to carry; zero when the run needed no supply leg.</summary>
+    public int SupplyUnits { get; set; }
+    public Guid? CourierRun { get; set; }
+    /// <summary>Empty when no supply leg ran; otherwise the courier run's end state (Completed, Refused, Failed, …).</summary>
+    public string SupplyState { get; set; } = string.Empty;
+    public string SupplyDetail { get; set; } = string.Empty;
+    public List<CharacterMarketRunOutcome> Characters { get; set; } = [];
+    public List<string> Results { get; set; } = [];
+}
+
+public sealed class MultiCharacterMarketRunStore(string path)
+{
+    private readonly AtomicDocumentStore<MultiCharacterMarketRunRecord> store = new(path);
+
+    public MultiCharacterMarketRunRecord? Load()
+    {
+        if (!store.Exists) return null;
+        var record = store.Load();
+        if (record.State == "Running")
+        {
+            record.State = "Interrupted";
+            record.Reason = $"Reload interrupted the run during {record.Phase}. Courier custody and market mutations keep their own records.";
+            foreach (var character in record.Characters.Where(c => c.State == "Running"))
+                character.State = "Interrupted";
+            record.Phase = MultiCharacterRunPhase.Idle;
+            store.Save(record);
+        }
+        return record;
+    }
+
+    public void Save(MultiCharacterMarketRunRecord record) => store.Save(record);
+
+    public void Clear()
+    {
+        if (store.Exists) File.Delete(store.Path);
+    }
+}
+
+/// <summary>
+/// Runs one Listing Plan across every character it lists on (D4): first a courier supply leg moving surplus plan stock
+/// to short characters (<see cref="CourierConductor"/> through <see cref="CourierSession"/>), then the ordinary
+/// <see cref="MarketRunExecutor"/> once per character on that character's slice of the plan, evaluated afresh against
+/// its live stock after logging in on it, then a return to the starting character. A plan that lists on one character
+/// and names no supply source goes straight to <see cref="MarketRunExecutor"/>, unchanged.
+/// <para>
+/// Characters are switched with the courier's own <see cref="ICharacterSwitchPort"/>. Stop forwards to whichever phase
+/// is running; Clear only ever waits on a courier run that is still running, because unsettled courier custody stays
+/// in the courier's journal and pane, and each market run's unconfirmed moves stay under its own review.
+/// </para>
+/// </summary>
+public sealed class MultiCharacterMarketRunExecutor
+{
+    // Lifestream finishing a login or travel refuses a switch as busy for a while: the courier allows the same minute.
+    private const int SwitchEligibilitySeconds = 60;
+    private const int SwitchSeconds = 180;
+    // After a login the runtime snapshot rebuilds for the new character and its bags are scanned before it evaluates.
+    private static readonly TimeSpan ObservationTimeout = TimeSpan.FromSeconds(60);
+    // A courier run or switch may hold the automation lease briefly after it ends, until its late calls settle.
+    private static readonly TimeSpan MarketStartTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(250);
+
+    private readonly MarketRunExecutor markets;
+    private readonly CourierSession courier;
+    private readonly ICharacterSwitchPort login;
+    private readonly AutomationLease automation;
+    private readonly AutoRetainerSuppression? suppression;
+    private readonly Func<QuartermasterRuntimeSnapshot> runtime;
+    private readonly Func<OwnerScope> currentCharacter;
+    private readonly Func<uint, ItemMetadata> metadata;
+    private readonly MultiCharacterMarketRunStore store;
+    private readonly Action<string>? warning;
+    private readonly Action<string>? information;
+    private readonly object gate = new();
+    private int running;
+    private int stopping;
+    private bool disposed;
+
+    internal MultiCharacterMarketRunExecutor(
+        MarketRunExecutor markets, CourierSession courier, ICharacterSwitchPort login, AutomationLease automation,
+        AutoRetainerSuppression? suppression, Func<QuartermasterRuntimeSnapshot> runtime, Func<OwnerScope> currentCharacter,
+        Func<uint, ItemMetadata> metadata, MultiCharacterMarketRunStore store, Action<string>? warning = null, Action<string>? information = null)
+    {
+        this.markets = markets; this.courier = courier; this.login = login; this.automation = automation; this.suppression = suppression;
+        this.runtime = runtime; this.currentCharacter = currentCharacter; this.metadata = metadata; this.store = store;
+        this.warning = warning; this.information = information;
+    }
+
+    /// <summary>The single-character executor every per-character run goes through; its live progress is the active character's.</summary>
+    public MarketRunExecutor Markets => markets;
+    public bool IsRunning => Volatile.Read(ref running) != 0;
+    public bool IsStopping => IsRunning && Volatile.Read(ref stopping) != 0;
+    public MultiCharacterRunPhase Phase { get; private set; } = MultiCharacterRunPhase.Idle;
+    /// <summary>The character being switched to or run on; null between phases and while idle.</summary>
+    public OwnerScope? ActiveCharacter { get; private set; }
+    public string Status { get; private set; } = string.Empty;
+    public MultiCharacterMarketRunRecord? Result { get; private set; }
+    public Task? ActiveTask { get; private set; }
+    public string? PersistenceError { get; private set; }
+    public bool CanStart => !disposed && !IsRunning && markets.CanStart;
+    /// <summary>Clear is open whenever no run is going and no courier run is active or holding unsettled custody.</summary>
+    public bool CanClear => !disposed && !IsRunning && Result is not null && !courier.IsActive &&
+                            !(Result.CourierRun is not null && courier.IsUnresolved);
+
+    /// <summary>Whether a plan needs the multi-character path: it lists on another character or names a supply source.</summary>
+    public static bool RequiresOrchestration(ListingPlan plan) =>
+        ListingPlanCatalog.IsMultiCharacter(plan) || plan.SupplySources.Count != 0;
+
+    public void Restore(MultiCharacterMarketRunRecord? record) => Result = record;
+
+    /// <summary>
+    /// Starts a run. A plan that does not <see cref="RequiresOrchestration"/> is handed to
+    /// <see cref="MarketRunExecutor.RunAsync"/> as it is. Any other plan runs its phases; <paramref name="evaluation"/>
+    /// and <paramref name="ownerPlacements"/> are then only the caller's preview: every character is evaluated
+    /// afresh once logged in on it.
+    /// </summary>
+    public Task RunAsync(ListingPlan plan, MarketRunEvaluation evaluation, bool draftDirty = false, bool reorganizeRetainers = false,
+        IReadOnlyList<ItemPlacementRule>? ownerPlacements = null)
+    {
+        if (!RequiresOrchestration(plan))
+            return markets.RunAsync(plan, evaluation, draftDirty, reorganizeRetainers, ownerPlacements);
+        lock (gate)
+        {
+            if (draftDirty || !CanStart || evaluation.PlanId != plan.Id || evaluation.PlanRevision != plan.Revision)
+                return Task.CompletedTask;
+            Interlocked.Exchange(ref running, 1);
+            Interlocked.Exchange(ref stopping, 0);
+            return ActiveTask = Task.Run(() => RunCoreAsync(plan, reorganizeRetainers));
+        }
+    }
+
+    /// <summary>Stops whichever phase runs: the courier leg, a character switch, or the active character's market run.</summary>
+    public void Stop()
+    {
+        if (!IsRunning) return;
+        Interlocked.Exchange(ref stopping, 1);
+        switch (Phase)
+        {
+            case MultiCharacterRunPhase.Supply: courier.Stop(); break;
+            case MultiCharacterRunPhase.Listing: markets.Cancel(); break;
+        }
+        // A switch polls the stop through the courier game's CanContinue; between phases the next check throws.
+    }
+
+    public void Clear()
+    {
+        lock (gate)
+        {
+            if (!CanClear) return;
+            try { store.Clear(); Result = null; PersistenceError = null; Status = string.Empty; }
+            catch (Exception e) { PersistenceError = $"Could not clear the multi-character run: {e.Message}"; }
+        }
+    }
+
+    public void CancelAndWait(TimeSpan timeout)
+    {
+        lock (gate)
+        {
+            Stop();
+            disposed = true;
+        }
+        try { ActiveTask?.Wait(timeout); } catch (AggregateException) { }
+    }
+
+    private async Task RunCoreAsync(ListingPlan plan, bool reorganizeRetainers)
+    {
+        var start = currentCharacter();
+        var record = new MultiCharacterMarketRunRecord
+        {
+            PlanId = plan.Id, PlanRevision = plan.Revision, PlanName = plan.Name, Start = start with { },
+            ReorganizeRetainers = reorganizeRetainers, StartedAtUtc = DateTime.UtcNow,
+        };
+        AutoRetainerSuppression.Scope? scope = null;
+        try
+        {
+            Result = record;
+            if (!start.HasStableIdentity)
+                throw new StopRunException("Refused", "The logged-in character is not identified yet.");
+            var snapshot = runtime();
+            var planned = MultiCharacterMarketRunPlanner.Evaluate(plan, Projections(snapshot, plan));
+            // Current character first (no relog), then the plan's order.
+            var characters = planned.PerCharacterRuns.Select(run => run.Character).Concat(planned.UnobservedCharacters)
+                .OrderBy(character => ListingPlanCatalog.SameCharacter(character, start) ? 0 : 1).ToArray();
+            record.Characters = [.. characters.Select(character => new CharacterMarketRunOutcome { Character = character with { }, CharacterName = character.CharacterName })];
+            foreach (var unobserved in planned.UnobservedCharacters)
+                Add(record, $"{unobserved.CharacterName} has not been observed on this client: it supplies nothing and is evaluated once logged in.");
+            Persist(record);
+            // AutoRetainer stays out between phases too: a login must not hand it the character before its run starts.
+            if (suppression is { IsAvailable: true }) scope = suppression.Acquire();
+
+            if (planned.SupplyTransfers.Count != 0)
+                await SupplyAsync(record, plan, planned, snapshot).ConfigureAwait(false);
+
+            foreach (var outcome in record.Characters)
+            {
+                ThrowIfStopping();
+                if (!ListingPlanCatalog.SameCharacter(currentCharacter(), outcome.Character))
+                    await SwitchAsync(outcome.Character).ConfigureAwait(false);
+                await ListAsync(record, plan, outcome, reorganizeRetainers).ConfigureAwait(false);
+                // A run that ended unclean keeps its character: its unconfirmed moves are reviewed there.
+                if (outcome.State is not ("Completed" or "NothingToDo" or "Failed"))
+                    throw new StopRunException(outcome.State == "Cancelled" ? "Cancelled" : "Stopped",
+                        $"{outcome.CharacterName}'s market run ended {outcome.State}: {outcome.Reason}");
+            }
+
+            ThrowIfStopping();
+            if (!ListingPlanCatalog.SameCharacter(currentCharacter(), start))
+            {
+                SetPhase(record, MultiCharacterRunPhase.Returning, start, $"Returning to {start.CharacterName}");
+                await SwitchAsync(start).ConfigureAwait(false);
+            }
+            var failed = record.Characters.Where(c => c.State == "Failed").ToArray();
+            record.State = failed.Length == 0 ? "Completed" : "Failed";
+            if (failed.Length != 0)
+                record.Reason = string.Join(" ", failed.Select(c => $"{c.CharacterName}: {c.Reason}"));
+        }
+        catch (StopRunException e) { record.State = e.State; record.Reason = e.Message; }
+        catch (OperationCanceledException) when (Volatile.Read(ref stopping) != 0)
+        { record.State = "Cancelled"; record.Reason = $"Stopped during {record.Phase}."; }
+        catch (Exception e)
+        {
+            record.State = "Stopped"; record.Reason = $"{e.GetType().Name}: {e.Message}";
+            warning?.Invoke($"MultiCharacterMarketRunFaulted: run={record.Id:N} plan={record.PlanId:N} phase={record.Phase}: {e}");
+        }
+        finally
+        {
+            try
+            {
+                foreach (var outcome in record.Characters.Where(c => c.State is "Pending" or "Running"))
+                {
+                    outcome.State = outcome.State == "Running" ? "Stopped" : "NotRun";
+                    if (outcome.Reason.Length == 0) outcome.Reason = record.Reason;
+                }
+                record.FinishedAtUtc = DateTime.UtcNow;
+                record.Phase = MultiCharacterRunPhase.Idle;
+                Phase = MultiCharacterRunPhase.Idle;
+                ActiveCharacter = null;
+                Status = record.State + (record.Reason.Length == 0 ? string.Empty : $": {record.Reason}");
+                Result = record;
+                Persist(record);
+                if (record.State != "Completed")
+                    warning?.Invoke($"MultiCharacterMarketRunEnded: run={record.Id:N} plan={record.PlanId:N} state={record.State} " +
+                        $"supply={(record.SupplyState.Length == 0 ? "none" : record.SupplyState)} reason={record.Reason}");
+                else
+                    information?.Invoke($"MultiCharacterMarketRunCompleted: run={record.Id:N} plan={record.PlanId:N} characters={record.Characters.Count}");
+            }
+            finally
+            {
+                try { scope?.Dispose(); }
+                finally { Volatile.Write(ref running, 0); }
+            }
+        }
+    }
+
+    // ---- Phase 1: supply ---------------------------------------------------------------------------
+
+    private async Task SupplyAsync(MultiCharacterMarketRunRecord record, ListingPlan plan, MultiCharacterMarketRunPlan planned,
+        QuartermasterRuntimeSnapshot snapshot)
+    {
+        record.SupplyUnits = planned.SupplyTransfers.Sum(t => t.Quantity);
+        SetPhase(record, MultiCharacterRunPhase.Supply, null, "Planning the supply leg");
+        if (courier.Conductor is null)
+            throw Supply(record, "Refused", "Refused", "The courier is not loaded.");
+        // A courier start resumes an unsettled journal instead of running a new plan: never mix the two.
+        if (courier.IsActive || courier.IsUnresolved)
+            throw Supply(record, "Refused", "Refused", "A courier run is active or unsettled; finish or clear it in Courier first.");
+        var settings = snapshot.State.Courier;
+        var carrier = courier.Link.Peers.FirstOrDefault(peer => CourierPlanner.Exact(peer.Character, settings.Carrier))?.Bags;
+        var courierPlan = MultiCharacterSupplyCourier.Build(plan, planned.SupplyTransfers, courier.Locations(snapshot), carrier,
+            settings, metadata, courier.WorldRegion, snapshot.Owner);
+        if (courierPlan.Trips.IsEmpty && courierPlan.Refusals.IsEmpty)
+        {
+            record.SupplyState = "NothingToMove";
+            record.SupplyDetail = "The observed containers hold none of the planned supply.";
+            Add(record, "Supply leg skipped: the observed containers hold none of the planned supply.");
+            Persist(record);
+            return;
+        }
+        var startGate = courier.StartGate(snapshot, courierPlan);
+        if (!startGate.CanStart)
+        {
+            var refused = string.Join("; ", courierPlan.Refusals.Select(r =>
+                $"{r.Name}: {r.Code}{(r.Source is null && r.Destination is null ? "" : $" ({r.Source ?? "?"} → {r.Destination ?? "?"})")}"));
+            throw Supply(record, "Refused", "Refused", startGate.Status is { Length: > 0 } status
+                ? refused.Length == 0 ? status : $"{status}. {refused}"
+                : refused.Length == 0 ? "The courier cannot start this supply leg." : refused);
+        }
+        var runId = Guid.NewGuid();
+        record.CourierRun = runId;
+        Status = $"Carrying supply: {courierPlan.Trips.Length} trip(s)";
+        Persist(record);
+        var settled = new TaskCompletionSource<(CourierSnapshot? Outcome, Exception? Fault)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!courier.StartPlan(courierPlan, settings, null, runId, (outcome, fault) => settled.TrySetResult((outcome, fault))))
+            throw Supply(record, "Refused", "Refused", "A courier run is already active.");
+        // A Stop that landed before the launch existed is forwarded now; the launch honors it.
+        if (Volatile.Read(ref stopping) != 0) courier.Stop();
+        var (ended, error) = await settled.Task.ConfigureAwait(false);
+        var stopped = Volatile.Read(ref stopping) != 0;
+        if (error is not null)
+            throw Supply(record, stopped ? "Stopped" : "Failed", "Failed",
+                error is CourierFault fault ? $"{fault.Code}: {fault.Message}" : $"{error.GetType().Name}: {error.Message}");
+        if (ended is not { State: "Completed" })
+        {
+            var custody = ended?.Custody is { IsDefaultOrEmpty: false } rows
+                ? $" Unsettled custody: {string.Join(", ", rows.Select(row => $"{row.Item} {row.Quality} × {row.Quantity} with {row.Holder}"))}; settle or clear it in Courier."
+                : string.Empty;
+            throw Supply(record, stopped ? "Stopped" : ended?.State == "Refused" ? "Refused" : "Failed", ended?.State ?? "Unknown",
+                $"{ended?.Code ?? "NoSnapshot"}: {ended?.Detail}{custody}");
+        }
+        record.SupplyState = "Completed";
+        record.SupplyDetail = string.Join(", ", ended.Lines.Select(line => $"{line.Name} × {line.Moved}"));
+        Add(record, $"Supply leg completed: {record.SupplyDetail}");
+        Persist(record);
+    }
+
+    private StopRunException Supply(MultiCharacterMarketRunRecord record, string state, string supplyState, string detail)
+    {
+        record.SupplyState = supplyState;
+        record.SupplyDetail = detail;
+        return new StopRunException(state, $"Supply leg {supplyState.ToLowerInvariant()}: {detail}");
+    }
+
+    // ---- Phase 2: per-character market runs --------------------------------------------------------
+
+    private async Task ListAsync(MultiCharacterMarketRunRecord record, ListingPlan plan, CharacterMarketRunOutcome outcome, bool reorganizeRetainers)
+    {
+        var character = outcome.Character;
+        outcome.State = "Running";
+        SetPhase(record, MultiCharacterRunPhase.Listing, character, $"Observing {character.CharacterName}'s stock");
+
+        // R1: evaluate against this character's live stock, after the courier delivery and any sales since it was last seen.
+        ListingPlan? slice = null;
+        MarketRunEvaluation? evaluation = null;
+        QuartermasterRuntimeSnapshot? snapshot = null;
+        string? unknown = null;
+        var until = DateTime.UtcNow + ObservationTimeout;
+        while (true)
+        {
+            ThrowIfStopping();
+            snapshot = runtime();
+            if (ListingPlanCatalog.SameCharacter(snapshot.Owner, character))
+            {
+                if (snapshot.State.ListingPlans.FirstOrDefault(p => p.Id == plan.Id) is not { } latest)
+                    throw new StopRunException("Stopped", "The Listing Plan was deleted.");
+                if (latest.Revision != plan.Revision)
+                    throw new StopRunException("Stopped", "The Listing Plan changed; the run stopped before the next character.");
+                slice = !ListingPlanCatalog.IsMultiCharacter(latest) && ListingPlanCatalog.SameCharacter(snapshot.Owner, latest.Owner)
+                    ? latest
+                    : ListingPlanCatalog.ForCharacter(latest, snapshot.Owner);
+                evaluation = MarketRunPlanner.Evaluate(slice, snapshot.Browser);
+                var bagsObserved = InventoryScanner.PlayerBags.All(bag =>
+                    snapshot.PlayerStorage.ObservedSources.Contains(bag.ToString(), StringComparer.Ordinal));
+                if (bagsObserved && evaluation.IsComplete) break;
+                unknown = !bagsObserved
+                    ? "player bags have not been observed yet"
+                    : evaluation.Items.Select(item => item.UnfilledUnits.UnknownReason ?? item.ReserveAfterRun.UnknownReason)
+                        .FirstOrDefault(reason => reason is not null) ?? "part of its stock is unknown";
+            }
+            else unknown = $"the client is still logged in as {snapshot.Owner.CharacterName}";
+            if (DateTime.UtcNow >= until)
+            {
+                Finish(record, outcome, "Failed",
+                    $"MultiCharacterRunStockUnobserved: {character.CharacterName}'s stock was not fully observed within {ObservationTimeout.TotalSeconds:0}s ({unknown}); nothing was listed there.");
+                return;
+            }
+            await Task.Delay(PollInterval).ConfigureAwait(false);
+        }
+
+        if (!MarketRunExecutor.HasWork(evaluation, reorganizeRetainers))
+        {
+            Finish(record, outcome, "NothingToDo", string.Empty);
+            return;
+        }
+        Status = $"Waiting to start {character.CharacterName}'s market run";
+        var startBy = DateTime.UtcNow + MarketStartTimeout;
+        while (!markets.CanStart)
+        {
+            ThrowIfStopping();
+            if (DateTime.UtcNow >= startBy)
+            {
+                var blocked = automation.AcquisitionBlockReason ?? markets.PersistenceError ??
+                    (markets.Result?.RequiresAcknowledgement == true ? "the last market run needs review in Market first" : "the market run executor is busy");
+                Finish(record, outcome, "Failed", $"MultiCharacterRunMarketBlocked: {character.CharacterName}'s market run could not start within {MarketStartTimeout.TotalSeconds:0}s: {blocked}");
+                throw new StopRunException("Stopped", outcome.Reason);
+            }
+            await Task.Delay(PollInterval).ConfigureAwait(false);
+        }
+
+        var placements = PlacementCatalog.OwnerPlacements(snapshot.State, character).Select(PlacementCatalog.Copy).ToArray();
+        var before = markets.Result;
+        Status = $"Market run on {character.CharacterName}";
+        var task = markets.RunAsync(slice!, evaluation, false, reorganizeRetainers, placements);
+        // A Stop between the phase change and the run's own reset of its cancel flag is forwarded again.
+        if (Volatile.Read(ref stopping) != 0) markets.Cancel();
+        await task.ConfigureAwait(false);
+        if (markets.Result is not { } result || ReferenceEquals(result, before))
+        {
+            Finish(record, outcome, "Failed", $"MultiCharacterRunNotStarted: {character.CharacterName}'s market run did not start " +
+                $"({automation.AcquisitionBlockReason ?? "the plan or its evaluation changed before it began"}).");
+            throw new StopRunException("Stopped", outcome.Reason);
+        }
+        outcome.MarketRunId = result.Id;
+        outcome.Listed = result.Mutations.Count(m => m.Intent.Kind == "Post" && m.Outcome == MarketMutationOutcome.Committed);
+        outcome.Repriced = result.Mutations.Count(m => m.Intent.Kind == "Reprice" && m.Outcome == MarketMutationOutcome.Committed);
+        outcome.StillShort = result.StillShort;
+        // An unconfirmed move keeps the run on this character, whatever state the run itself ended in.
+        Finish(record, outcome, result.State == "Completed" && result.RequiresAcknowledgement ? "Stopped" : result.State,
+            result.RequiresAcknowledgement && result.Reason.Length == 0 ? "A move needs a check in Market." : result.Reason);
+    }
+
+    private void Finish(MultiCharacterMarketRunRecord record, CharacterMarketRunOutcome outcome, string state, string reason)
+    {
+        outcome.State = state;
+        outcome.Reason = reason;
+        if (state == "Failed") warning?.Invoke($"MultiCharacterRunCharacterFailed: run={record.Id:N} {reason}");
+        Add(record, $"{outcome.CharacterName}: {state}" +
+            (state is "Completed" or "Stopped" or "Cancelled" ? $" · listed {outcome.Listed}, repriced {outcome.Repriced}, still short {outcome.StillShort}" : string.Empty) +
+            (reason.Length == 0 ? string.Empty : $" · {reason}"));
+        ActiveCharacter = null;
+        Persist(record);
+    }
+
+    // ---- Character switching -----------------------------------------------------------------------
+
+    /// <summary>
+    /// Logs in on <paramref name="target"/> through the courier's character-switch port, as the courier does: wait up
+    /// to a minute for the switch to be allowed, then switch, under the automation lease so nothing else starts mid-login.
+    /// </summary>
+    private async Task SwitchAsync(OwnerScope target)
+    {
+        ThrowIfStopping();
+        var phase = Phase == MultiCharacterRunPhase.Returning ? MultiCharacterRunPhase.Returning : MultiCharacterRunPhase.Switching;
+        if (Result is { } record) SetPhase(record, phase, target, $"Switching to {target.CharacterName}");
+        var leaseUntil = DateTime.UtcNow + MarketStartTimeout;
+        IDisposable? lease;
+        while (!automation.TryAcquire("multi-character market run", out lease))
+        {
+            ThrowIfStopping();
+            if (DateTime.UtcNow >= leaseUntil)
+                throw new StopRunException("Stopped", $"MultiCharacterRunSwitchBlocked: switching to {target.CharacterName}: {automation.AcquisitionBlockReason}");
+            await Task.Delay(PollInterval).ConfigureAwait(false);
+        }
+        try
+        {
+            // The switch port keys its durable submission marker by step and polls the stop through CanContinue.
+            CourierGame.Step.Value = Guid.NewGuid();
+            CourierGame.CanContinue.Value = () => Volatile.Read(ref stopping) == 0 && !disposed;
+            var eligibleBy = DateTimeOffset.UtcNow.AddSeconds(SwitchEligibilitySeconds);
+            while (true)
+            {
+                var refusal = await login.SwitchRefusalAsync(Deadline.After("SwitchEligibilityObservation", 5)).ConfigureAwait(false);
+                if (refusal is { Outcome: CourierOutcome.Succeeded, Value: null or "" }) break;
+                ThrowIfStopping();
+                if (DateTimeOffset.UtcNow >= eligibleBy)
+                    throw new StopRunException("Stopped", $"MaySwitchNowDeadline: switching to {target.CharacterName} was not allowed within " +
+                        $"{SwitchEligibilitySeconds}s: {(refusal.Outcome == CourierOutcome.Succeeded ? refusal.Value : $"{refusal.Code}: {refusal.Detail}")}");
+                await Task.Delay(150).ConfigureAwait(false);
+            }
+            var switched = await login.SwitchAsync(target, Deadline.After("CharacterSwitch", SwitchSeconds)).ConfigureAwait(false);
+            if (switched.Outcome == CourierOutcome.Cancelled || Volatile.Read(ref stopping) != 0)
+                throw new OperationCanceledException();
+            if (switched.Outcome != CourierOutcome.Succeeded)
+                throw new StopRunException("Stopped", $"CharacterSwitch{switched.Outcome}: switching to {target.CharacterName}: {switched.Code}: {switched.Detail}");
+            if (!ListingPlanCatalog.SameCharacter(switched.Value ?? new(), target))
+                throw new StopRunException("Stopped", $"SwitchIdentityMismatch: expected {target.CharacterName}, logged in as {switched.Value?.CharacterName ?? "nobody"}.");
+            information?.Invoke($"MultiCharacterRunSwitched: logged in as {target.CharacterName}.");
+        }
+        finally { lease!.Dispose(); }
+    }
+
+    // ---- Helpers ----------------------------------------------------------------------------------
+
+    /// <summary>The logged-in character's live projection, and every other participant's or supply source's last observed one.</summary>
+    private Dictionary<ulong, BrowserProjection> Projections(QuartermasterRuntimeSnapshot snapshot, ListingPlan plan)
+    {
+        var projections = new Dictionary<ulong, BrowserProjection>();
+        if (snapshot.Owner.LocalContentId is { } here) projections[here] = snapshot.Browser;
+        foreach (var character in ListingPlanCatalog.ParticipatingCharacters(plan).Append(plan.Owner).Concat(plan.SupplySources))
+            if (character.LocalContentId is { } id && !projections.ContainsKey(id) && courier.Stock(snapshot, character) is { } projection)
+                projections[id] = projection;
+        return projections;
+    }
+
+    private void SetPhase(MultiCharacterMarketRunRecord record, MultiCharacterRunPhase phase, OwnerScope? character, string status)
+    {
+        Phase = phase;
+        record.Phase = phase;
+        ActiveCharacter = character;
+        Status = status;
+        Persist(record);
+    }
+
+    private void ThrowIfStopping()
+    {
+        if (Volatile.Read(ref stopping) != 0 || disposed) throw new OperationCanceledException();
+    }
+
+    private static void Add(MultiCharacterMarketRunRecord record, string message) => record.Results.Add(message);
+
+    /// <summary>The orchestration record is advisory (custody and mutations keep their own journals): a failed save warns and the run goes on.</summary>
+    private void Persist(MultiCharacterMarketRunRecord record)
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            try { store.Save(record); PersistenceError = null; }
+            catch (Exception e)
+            {
+                PersistenceError = $"Multi-character run persistence failed: {e.Message}";
+                warning?.Invoke($"MultiCharacterRunPersistFailed: run={record.Id:N}: {e.Message}");
+            }
+        }
+    }
+
+    private sealed class StopRunException(string state, string message) : Exception(message)
+    {
+        public string State { get; } = state;
+    }
+}
+
+/// <summary>
+/// Turns a multi-character plan's supply transfers into an ordinary <see cref="CourierPlan"/> through
+/// <see cref="CourierPlanner.Build"/>, so the courier retrieves retainer stock with its own Retrieve step and packs
+/// stacks (stack-size-1 sub parts included) into as many trips as the carrier's free slots need.
+/// <para>
+/// Each (item, quality) becomes one courier line of exact places: every source container it draws from is bounded to
+/// what it keeps (bags first, then retainers in observed order, until the source's planned units are covered) and each
+/// destination's bags are bounded to what they hold plus what they receive, so the line moves exactly the planned
+/// units and nothing outside the plan. A character that both gives and receives an item moves only the difference.
+/// </para>
+/// </summary>
+internal static class MultiCharacterSupplyCourier
+{
+    internal static CourierPlan Build(ListingPlan plan, IReadOnlyList<MultiCharacterSupplyTransfer> transfers,
+        IReadOnlyList<CourierLocation> locations, InventoryView? carrier, CourierSettings settings,
+        Func<uint, ItemMetadata> metadata, Func<uint, uint>? worldRegion, OwnerScope owner)
+    {
+        var stowage = new StowagePlan
+        {
+            IsEphemeral = true, Id = plan.Id, Revision = plan.Revision, Owner = owner with { }, Name = plan.Name,
+        };
+        var rules = new List<TargetPlanItem>();
+        foreach (var group in transfers.GroupBy(t => (t.ItemId, t.Quality)))
+        {
+            var (item, quality) = group.Key;
+            var net = new List<(OwnerScope Character, int Units)>();
+            void Move(OwnerScope who, int units)
+            {
+                var index = net.FindIndex(entry => ListingPlanCatalog.SameCharacter(entry.Character, who));
+                if (index < 0) net.Add((who, units));
+                else net[index] = (net[index].Character, net[index].Units + units);
+            }
+            foreach (var transfer in group)
+            {
+                Move(transfer.Destination, transfer.Quantity);
+                Move(transfer.Source, -transfer.Quantity);
+            }
+            var entries = ImmutableArray.CreateBuilder<CourierPlace>();
+            foreach (var (who, units) in net.Where(entry => entry.Units < 0))
+            {
+                var give = -units;
+                var held = locations.Where(at => at.Character.Matches(who))
+                    .OrderBy(at => at.Retainer.HasValue)
+                    .Select(at => (At: at, Units: Count(at, item, quality)))
+                    .Where(entry => entry.Units > 0);
+                foreach (var (at, has) in held)
+                {
+                    if (give == 0) break;
+                    var take = Math.Min(has, give);
+                    give -= take;
+                    entries.Add(new(at.Character with { }, at.Retainer, has - take, has - take));
+                }
+            }
+            foreach (var (who, units) in net.Where(entry => entry.Units > 0))
+            {
+                var bags = locations.FirstOrDefault(at => at.Retainer is null && at.Character.Matches(who));
+                var has = bags is null ? 0 : Count(bags, item, quality);
+                // Unobserved bags hold nothing to the planner, which refuses the line as DestinationUnknown.
+                entries.Add(new((bags?.Character ?? who) with { }, null, has + units, has + units));
+            }
+            rules.Add(new TargetPlanItem
+            {
+                StowagePlanId = stowage.Id,
+                ItemId = item,
+                ItemName = group.First().ItemName,
+                Quality = quality,
+                Courier = new CourierLine { Entries = entries.ToImmutable() },
+            });
+        }
+        return CourierPlanner.Build(stowage, rules, locations, carrier, settings, metadata, worldRegion: worldRegion);
+    }
+
+    private static int Count(CourierLocation at, uint item, ItemQualityPolicy quality) =>
+        at.Inventory.Stock.Where(stack => stack.ItemId == item &&
+            (quality == ItemQualityPolicy.Any || stack.Hq == (quality == ItemQualityPolicy.HqOnly))).Sum(stack => stack.Units);
+}
