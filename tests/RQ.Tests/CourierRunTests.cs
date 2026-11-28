@@ -642,7 +642,7 @@ public sealed class CourierRunTests : IDisposable
         }
         public Task<Result<InventoryView>> ObserveAsync(Deadline d) => OK(View());
         public Task<Result<string>> SwitchRefusalAsync(Deadline deadline) => OK("");
-        public Task<Result<OwnerScope>> SwitchAsync(OwnerScope target, Deadline d) { Log.Add($"Switch:{target.CharacterName}"); return OK(who = target); }
+        public Task<Result<OwnerScope>> SwitchAsync(OwnerScope target, Deadline d, uint? destinationWorld = null) { Log.Add($"Switch:{target.CharacterName}"); return OK(who = target); }
         public Task<Result<bool>> EnsureWorldAsync(uint world, Deadline d) { Log.Add($"World:{who.CharacterName}@{world}"); worlds[who] = world; return OK(true); }
         public Task<Result<bool>> ReturnHomeAsync(Deadline d) { Log.Add($"ReturnHome:{who.CharacterName}"); worlds[who] = who.HomeWorldId ?? 1; return OK(true); }
         public Task<Result<bool>> GoInRangeAsync(MeetingBell bell, Deadline d) { Log.Add($"Meet:{bell.Label}@{World}"); return OK(true); }

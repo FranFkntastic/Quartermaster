@@ -559,7 +559,9 @@ public sealed class CourierConductor
         return reply;
     }
     private static CourierFault Fault(string code, string detail) => new(CourierOutcome.Indeterminate, code, detail);
-    private async Task Switch(OwnerScope target)
+    // A destination world lets the switch travel on login; that can add a data-center crossing to the logout and
+    // login, so its deadline covers one.
+    private async Task Switch(OwnerScope target, uint? destinationWorld = null)
     {
         if (CourierPlanner.Exact((await Observe(observation: true)).Character, target)) return;
         var deadline = Deadline.After("MaySwitchNow", 60);
@@ -568,7 +570,9 @@ public sealed class CourierConductor
             if (stop || DateTimeOffset.UtcNow >= deadline.Expires) throw new CourierFault(CourierOutcome.Failed, "MaySwitchNowDeadline", $"MaySwitchNow 60s: {reason}");
             await Task.Delay(150);
         }
-        if (!CourierPlanner.Exact(await calls.Call("CharacterSwitch", 180, d => login.SwitchAsync(target, d)), target))
+        if (!CourierPlanner.Exact(await calls.Call("CharacterSwitch",
+                destinationWorld is { } world && world != target.HomeWorldId ? Math.Max(180, Deadline.DataCenterSeconds) : 180,
+                d => login.SwitchAsync(target, d, destinationWorld)), target))
             throw Fault("SwitchIdentityMismatch", target.CharacterName);
     }
     public async Task<CourierSnapshot> StartAsync(CourierPlan plan, CourierSettings settings, Guid? runId = null)
@@ -937,7 +941,7 @@ public sealed class CourierConductor
                         // pickup meanwhile; later ones it heads for after the previous hand-in.
                         if (r.CarrierMove == null && r.Custody.IsEmpty && Carried(r, s.Trip, -1) == null && Carried(r, s.Trip, 1) is { } first)
                             Launch(new(Guid.NewGuid(), CourierCommand.Travel, first.Source, first.Pickup));
-                        await Switch(t.Source); await Meet(t.Pickup); break;
+                        await Switch(t.Source, t.Pickup.World); await Meet(t.Pickup); break;
                     case CourierPhase.EnsureSource:
                         // The carrier heads for the pickup in the background while the owner switches, reaches it
                         // and retrieves; CarrierToSource waits for it. It may already have set out after the previous
@@ -946,7 +950,7 @@ public sealed class CourierConductor
                             await SettleMove();
                         if (r.CarrierMove == null && Carried(r, s.Trip, -1)?.Dropoff.SamePlace(t.Pickup) != true)
                             Launch(new(Guid.NewGuid(), CourierCommand.Travel, t.Source, t.Pickup));
-                        await Switch(t.Source); await Meet(t.Pickup); break;
+                        await Switch(t.Source, t.Pickup.World); await Meet(t.Pickup); break;
                     case CourierPhase.SwitchToDestination:
                         // Both legs are authorized by this single persisted rendezvous intent.
                         async Task OwnerToDestination()
@@ -955,7 +959,7 @@ public sealed class CourierConductor
                             // so it is never left on a visited data center. A resumed step whose switch already ran skips it.
                             if (t.Pickup.World != t.Source.HomeWorldId && CourierPlanner.Exact(owner.Character, t.Source))
                                 await calls.Call("SourceReturnHome", Deadline.DataCenterSeconds, worlds.ReturnHomeAsync);
-                            await Switch(t.Destination); await Meet(t.Dropoff);
+                            await Switch(t.Destination, t.Dropoff.World); await Meet(t.Dropoff);
                         }
                         // An owner leg that faults stops the carrier instead of waiting out its travel deadline. A carrier
                         // that is itself the source was never at a pickup: it always travels (arriving at once if already there).
