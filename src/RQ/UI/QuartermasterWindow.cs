@@ -191,7 +191,8 @@ public sealed class QuartermasterWindow : Window
             retainerRefresh,
             marketRunPane,
             log,
-            () => runtimeSnapshots.Current);
+            () => runtimeSnapshots.Current,
+            courier);
         transferReviewDialog = transferReview = new(
             () => runtimeSnapshots.Current,
             transferPlanWorkspace.ResolveProjection,

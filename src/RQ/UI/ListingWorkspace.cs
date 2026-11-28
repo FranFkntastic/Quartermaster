@@ -52,7 +52,6 @@ internal sealed class ListingWorkspace
     private readonly DalamudTableProjection<ListingSlotView> slotsWithoutMarket;
     internal RQ.Interop.ComplicatedMarketBoardItemClient? ItemClient { get; set; }
     private string? itemOpenStatus;
-    private (long Planning, int Draft) projectionKey = (-1, -1);
     private IReadOnlyList<ListingRetainerRow> projection = [];
     private IReadOnlySet<ulong> dirtyRetainers = new HashSet<ulong>();
     private readonly Dictionary<string, IReadOnlyList<ItemChoice>> catalogs = [];
@@ -72,15 +71,25 @@ internal sealed class ListingWorkspace
     private string? bulkUnits;
     private string? bulkPrice;
     internal ListingMarketView? Market { get; set; }
+    private readonly CourierSession? courier;
+    // Other characters opened on a plan before any slot lists there, by plan; a character with planned slots always shows.
+    private readonly Dictionary<Guid, List<OwnerScope>> openedCharacters = [];
+    private int openedVersion;
+    private (long Planning, int Draft, int Opened) projectionKey = (-1, -1, -1);
+    // Per retainer row: the projection and roster its character is evaluated against (the owner's live ones, or another
+    // character's last observed ones).
+    private Dictionary<ulong, (BrowserProjection Browser, IReadOnlySet<ulong> Current)> rowContext = [];
     private void OpenItem(uint id) => itemOpenStatus = ItemClient?.Open(id);
 
     public ListingWorkspace(WorkbenchState workbench, ListingNavigationCoordinator navigation,
         AgentBridgeUiReviewRegistry registry, ListingPlanDraftSession session,
         Func<string, int, IReadOnlyList<ItemChoice>> searchItems, Func<uint, bool?> listability,
         RetainerRefreshCoordinator refresh, MarketRunPane runPane, Dalamud.Plugin.Services.IPluginLog log,
-        Func<QuartermasterRuntimeSnapshot> runtimeSnapshots)
+        Func<QuartermasterRuntimeSnapshot> runtimeSnapshots, CourierSession? courier = null)
     {
         this.log = log;
+        this.courier = courier;
+        runPane.Courier = courier;
         this.runtimeSnapshots = runtimeSnapshots;
         this.workbench = workbench; this.navigation = navigation; this.registry = registry; this.session = session;
         this.searchItems = searchItems; this.listability = listability; this.refresh = refresh; this.runPane = runPane;
@@ -90,9 +99,9 @@ internal sealed class ListingWorkspace
         runPane.Registry = registry;
         retainerTable = new(
         [
-            new("Retainer", 1, r => r.RetainerName, r => r.RetainerName,
+            new("Retainer", 1, r => r.Label, r => r.Label,
                 Flags: ImGuiTableColumnFlags.WidthStretch,
-                Draw: r => ImGui.TextUnformatted($"{(workbench.IsListingExpanded(r.RetainerId) ? "v" : ">")} {r.RetainerName}{(dirtyRetainers.Contains(r.RetainerId) ? " *" : string.Empty)}"), Id: "retainer"),
+                Draw: r => ImGui.TextUnformatted($"{(workbench.IsListingExpanded(r.RetainerId) ? "v" : ">")} {r.Label}{(dirtyRetainers.Contains(r.RetainerId) ? " *" : string.Empty)}"), Id: "retainer"),
             new("Slots", SlotsColumnWidth, r => (r.PlannedSlots + r.UnplannedSlots).ToString(),
                 r => r.PlannedSlots + r.UnplannedSlots, Draw: DrawSlots, Id: "slots", SelectionTargetFraction: 1),
             // No row target here: the open-in-game icon sits in this cell.
@@ -133,17 +142,65 @@ internal sealed class ListingWorkspace
 
     private IReadOnlyList<ListingRetainerRow> Resolve(QuartermasterRuntimeSnapshot runtime)
     {
-        if (session.Draft is null) return [];
-        if (projectionKey != (runtime.PlanningRevision, session.Version))
+        if (session.Draft is not { } draft) return [];
+        if (projectionKey != (runtime.PlanningRevision, session.Version, openedVersion))
         {
-            var savedIds = ListingPlanCatalog.FindPlan(runtime.State, runtime.Owner, session.Draft.PlanId)?.Assignments.Where(a => a.Enabled).Select(a => a.ItemId).ToHashSet() ?? [];
-            projection = ListingRetainerProjection.Build(session.Draft, runtime.Browser, session.CurrentRetainerIds(runtime),
-                listability, savedIds);
+            var savedIds = ListingPlanCatalog.FindPlan(runtime.State, runtime.Owner, draft.PlanId)?.Assignments.Where(a => a.Enabled).Select(a => a.ItemId).ToHashSet() ?? [];
+            var current = session.CurrentRetainerIds(runtime);
+            var rows = ListingRetainerProjection.Build(draft, runtime.Browser, current, listability, savedIds).ToList();
+            rowContext = rows.ToDictionary(r => r.RetainerId, _ => (runtime.Browser, current));
+            // Another character's retainers follow the owner's, each labelled with that character; a plan that lists only
+            // on its owner, with no other character opened, adds nothing.
+            foreach (var character in ShownCharacters(runtime, draft))
+            {
+                var browser = courier?.Stock(runtime, character) ?? new BrowserProjection { Scopes = [], Items = [], Listings = [], Owner = character };
+                var theirs = ListingPlanDraftSession.RetainerIds(runtime, character);
+                foreach (var row in ListingRetainerProjection.Build(draft, browser, theirs, listability, savedIds, character,
+                             CourierSession.Retainers(runtime, character)))
+                {
+                    if (!rowContext.TryAdd(row.RetainerId, (browser, theirs))) continue;
+                    rows.Add(row);
+                }
+            }
+            projection = rows;
             dirtyRetainers = session.DirtyRetainerIds();
-            projectionKey = (runtime.PlanningRevision, session.Version);
+            projectionKey = (runtime.PlanningRevision, session.Version, openedVersion);
         }
         return projection;
     }
+
+    /// <summary>Other characters whose retainers this plan can list on: identified, not the courier carrier, with retainers.</summary>
+    private IReadOnlyList<OwnerScope> ListableCharacters(QuartermasterRuntimeSnapshot runtime) => courier is null ? [] :
+        courier.Characters(runtime).Where(c => !ListingPlanCatalog.SameCharacter(c, runtime.Owner) && !CourierSession.IsCarrier(runtime, c) &&
+            CourierSession.Retainers(runtime, c).Count > 0).ToArray();
+
+    /// <summary>Other characters whose stock may supply this plan: every other identified, non-carrier character.</summary>
+    private IReadOnlyList<OwnerScope> SupplyCharacters(QuartermasterRuntimeSnapshot runtime) => courier is null ? [] :
+        courier.Characters(runtime).Where(c => !ListingPlanCatalog.SameCharacter(c, runtime.Owner) && !CourierSession.IsCarrier(runtime, c)).ToArray();
+
+    /// <summary>Characters other than the owner the draft has slots on, then those opened on it, each once.</summary>
+    private IReadOnlyList<OwnerScope> ShownCharacters(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft)
+    {
+        var shown = new List<OwnerScope>();
+        foreach (var character in draft.Assignments.Select(a => a.EffectiveOwner(draft.Owner))
+                     .Concat(openedCharacters.GetValueOrDefault(draft.PlanId) ?? []))
+            if (!ListingPlanCatalog.SameCharacter(character, runtime.Owner) && !shown.Any(known => ListingPlanCatalog.SameCharacter(known, character)))
+                shown.Add(character);
+        return shown;
+    }
+
+    private bool HasSlotsOn(ListingPlanDraft draft, OwnerScope character) =>
+        draft.Assignments.Any(a => ListingPlanCatalog.SameCharacter(a.EffectiveOwner(draft.Owner), character));
+
+    private void ToggleOpened(ListingPlanDraft draft, OwnerScope character)
+    {
+        if (!openedCharacters.TryGetValue(draft.PlanId, out var opened)) openedCharacters[draft.PlanId] = opened = [];
+        if (opened.RemoveAll(known => ListingPlanCatalog.SameCharacter(known, character)) == 0) opened.Add(character with { });
+        openedVersion++;
+    }
+
+    private (BrowserProjection Browser, IReadOnlySet<ulong> Current) Context(QuartermasterRuntimeSnapshot runtime, ListingRetainerRow row) =>
+        rowContext.TryGetValue(row.RetainerId, out var context) ? context : (runtime.Browser, session.CurrentRetainerIds(runtime));
 
     public void Focus(QuartermasterRuntimeSnapshot runtime, ListingItemKey key)
     {
@@ -211,7 +268,7 @@ internal sealed class ListingWorkspace
         Market?.DrawToolbar(runtime, all);
         var visible = all.Where(r => string.IsNullOrWhiteSpace(search) ||
             r.PlanRows.Any(a => a.Assignment.ItemName.Contains(search, StringComparison.OrdinalIgnoreCase)) ||
-            runtime.Browser.GetListings(BrowserScope.RetainerKey(r.RetainerId)).Any(l => l.ItemName.Contains(search, StringComparison.OrdinalIgnoreCase))).ToArray();
+            Context(runtime, r).Browser.GetListings(BrowserScope.RetainerKey(r.RetainerId)).Any(l => l.ItemName.Contains(search, StringComparison.OrdinalIgnoreCase))).ToArray();
         // Filtering hides rows, not intent: neither focus nor expansions follow display indexes.
 
         var avail = ImGui.GetContentRegionAvail();
@@ -267,11 +324,21 @@ internal sealed class ListingWorkspace
     private void DrawPlanHeader(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft)
     {
         const string menuLabel = "…##RQListingPlanMenu";
-        var width = Math.Max(120f, ImGui.GetContentRegionAvail().X - DalamudUiLayout.ButtonWidth(menuLabel) - ImGui.GetStyle().ItemSpacing.X);
+        var spacing = ImGui.GetStyle().ItemSpacing.X;
+        var supply = draft.SupplySources.Count == 0 ? null : $"Supply: {string.Join(", ", draft.SupplySources.Select(c => c.CharacterName))}";
+        var supplyWidth = supply is null ? 0 : ImGui.CalcTextSize(supply).X + spacing;
+        var width = Math.Max(120f, ImGui.GetContentRegionAvail().X - DalamudUiLayout.ButtonWidth(menuLabel) - spacing - supplyWidth);
         if (renamingPlanId == draft.PlanId)
             DrawPlanRename(runtime, width);
         else
             DrawPlanSelector(runtime, draft, width);
+        if (supply is not null)
+        {
+            ImGui.SameLine();
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextDisabled(supply);
+            if (ImGui.IsItemClicked()) ImGui.OpenPopup("RQListingPlanMenu");
+        }
         ImGui.SameLine();
         DrawPlanMenu(runtime, draft, menuLabel);
     }
@@ -379,11 +446,13 @@ internal sealed class ListingWorkspace
             () => session.DuplicatePlan(runtimeSnapshots()), draft.IsNew ? "Save the plan first" : planName);
         registry.RegisterLastButton("quartermaster.listings.plan.delete", "Delete the active Listing Plan", true,
             () => session.DeletePlan(runtimeSnapshots()), planName);
+        RegisterCharacterActions(runtime, draft);
 
         if (!DalamudOwnedPopup.BeginOpaquePopup("RQListingPlanMenu")) return;
         if (ImGui.MenuItem("New plan")) session.CreatePlan(runtime);
         if (ImGui.MenuItem("Rename")) StartRename(draft);
         if (ImGui.MenuItem("Duplicate", string.Empty, false, !draft.IsNew)) session.DuplicatePlan(runtime);
+        DrawCharacterMenus(runtime, draft);
         ImGui.Separator();
         if (ImGui.BeginMenu("Delete"))
         {
@@ -391,6 +460,83 @@ internal sealed class ListingWorkspace
             ImGui.EndMenu();
         }
         ImGui.EndPopup();
+    }
+
+    /// <summary>
+    /// "List on" opens another character's retainers in the table (a character with planned slots stays open) and
+    /// "Supply sources" picks the characters whose stock may be couriered to a short one. Both exist only when the
+    /// account has another character.
+    /// </summary>
+    private void DrawCharacterMenus(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft)
+    {
+        var listable = ListableCharacters(runtime);
+        var suppliers = SupplyCharacters(runtime);
+        if (listable.Count == 0 && suppliers.Count == 0) return;
+        ImGui.Separator();
+        if (listable.Count > 0 && ImGui.BeginMenu("List on"))
+        {
+            ImGui.MenuItem($"{runtime.Owner.CharacterName}##list-on-owner", string.Empty, true, false);
+            var shown = ShownCharacters(runtime, draft);
+            foreach (var character in listable)
+            {
+                var planned = HasSlotsOn(draft, character);
+                var on = shown.Any(known => ListingPlanCatalog.SameCharacter(known, character));
+                if (ImGui.MenuItem($"{character.CharacterName}##list-on-{character.LocalContentId}", string.Empty, on, !planned))
+                    ToggleOpened(draft, character);
+                if (planned && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip("Has planned slots");
+            }
+            ImGui.EndMenu();
+        }
+        if (suppliers.Count > 0 && ImGui.BeginMenu("Supply sources"))
+        {
+            foreach (var character in suppliers)
+            {
+                var on = draft.SupplySources.Any(known => ListingPlanCatalog.SameCharacter(known, character));
+                if (ImGui.MenuItem($"{character.CharacterName}##supply-{character.LocalContentId}", string.Empty, on))
+                    session.ToggleSupplySource(character);
+            }
+            ImGui.EndMenu();
+        }
+    }
+
+    /// <summary>Bridge equivalents of the plan menu's List on / Supply sources toggles, registered only when the menus exist.</summary>
+    private void RegisterCharacterActions(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft)
+    {
+        OwnerScope? Named(IReadOnlyList<OwnerScope> characters, System.Text.Json.JsonElement? arguments)
+        {
+            var name = arguments is { ValueKind: System.Text.Json.JsonValueKind.Object } value &&
+                       value.TryGetProperty("character", out var nameValue) ? nameValue.GetString()?.Trim() : null;
+            return characters.FirstOrDefault(c => string.Equals(c.CharacterName, name, StringComparison.OrdinalIgnoreCase));
+        }
+        var schema = new AgentBridgeActionArgumentSchema([new("character", AgentBridgeActionArgumentKind.String, Required: true)]);
+        var listable = ListableCharacters(runtime);
+        var shown = listable.Count == 0 ? [] : ShownCharacters(runtime, draft);
+        if (listable.Count > 0)
+            registry.RegisterLastAction("quartermaster.listings.plan.list-on", "Show or hide another character's retainers in the plan",
+                AgentBridgeUiControlKind.Toggle, true, false,
+                string.Join(" | ", listable.Select(c => shown.Any(k => ListingPlanCatalog.SameCharacter(k, c)) ? $"[{c.CharacterName}]" : c.CharacterName)),
+                schema, arguments =>
+                {
+                    var current = runtimeSnapshots();
+                    if (session.Draft is not { } open || Named(ListableCharacters(current), arguments) is not { } character)
+                        return AgentBridgeUiActionResult.Fail("No such character with retainers on this account.");
+                    if (HasSlotsOn(open, character)) return AgentBridgeUiActionResult.Fail("Has planned slots");
+                    ToggleOpened(open, character);
+                    return AgentBridgeUiActionResult.Ok($"{character.CharacterName} toggled.");
+                });
+        var suppliers = SupplyCharacters(runtime);
+        if (suppliers.Count > 0)
+            registry.RegisterLastAction("quartermaster.listings.plan.supply-sources", "Toggle a supply source character for the plan",
+                AgentBridgeUiControlKind.Toggle, true, draft.SupplySources.Count > 0,
+                string.Join(" | ", suppliers.Select(c => draft.SupplySources.Any(k => ListingPlanCatalog.SameCharacter(k, c)) ? $"[{c.CharacterName}]" : c.CharacterName)),
+                schema, arguments =>
+                {
+                    var current = runtimeSnapshots();
+                    if (session.Draft is null || Named(SupplyCharacters(current), arguments) is not { } character)
+                        return AgentBridgeUiActionResult.Fail("No such character on this account.");
+                    session.ToggleSupplySource(character);
+                    return AgentBridgeUiActionResult.Ok($"{character.CharacterName} toggled as a supply source.");
+                });
     }
 
     /// <summary>Swaps the retainer list for the placement matrix; an item name filters it to that item.</summary>
@@ -503,7 +649,7 @@ internal sealed class ListingWorkspace
         }
         else DrawState(row.State);
         if (ImGui.IsItemClicked()) workbench.ToggleListing(row.RetainerId);
-        if (!row.Available) return;
+        if (!row.Available || row.Character is not null) return;
         var size = ImGui.GetTextLineHeight();
         ImGui.SameLine();
         ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), right - size));
@@ -716,10 +862,10 @@ internal sealed class ListingWorkspace
         var included = planned.Count(s => s.Assignment!.Enabled);
         var excluded = planned.Length - included;
         var editable = retainer.Available;
-        var current = session.CurrentRetainerIds(runtime);
+        var (browser, current) = Context(runtime, retainer);
         var adoptable = editable
             ? picked.Where(s => s.Listing is not null && s.Listed != ListingSlotListed.Match &&
-                session.CanAdoptListed(retainer.RetainerId, s.Listing, runtime.Browser, current)).ToArray()
+                session.CanAdoptListed(retainer.RetainerId, s.Listing, browser, current)).ToArray()
             : [];
         var canInclude = excluded > 0 && excluded <= session.Free(retainer.RetainerId);
         var buttons = new List<(string Label, Action Apply)>();
@@ -749,7 +895,7 @@ internal sealed class ListingWorkspace
             var hint = items.Length == 1 && items[0].ItemId != 0 ? $"{items[0].ItemName} {TransferPresentation.QualityLabel(items[0].Quality, anyLabel: "NQ")}" :
                 planned.Length > 0 ? "Mixed" : "Item";
             ImGui.SameLine();
-            ResolveChoices(runtime, retainer.RetainerId, bulkItemInput);
+            ResolveChoices(runtime, retainer.RetainerId, browser, bulkItemInput);
             if (DalamudSuggestionInputRenderer.Draw("RQSlotItem", bulkItemInput, choices, itemWidth, hint, 8, out var choice) && choice is not null)
                 ApplyItem(runtime, retainer, picked, choice);
             if (planned.Length > 0)
@@ -817,11 +963,17 @@ internal sealed class ListingWorkspace
         // Reuse the price this retainer already plans for the item; never carry another item's price or units over.
         var price = session.Draft?.Assignments.FirstOrDefault(a => a.RetainerId == retainer.RetainerId &&
             a.ItemId == choice.ItemId && a.Quality == choice.Quality && a.UnitPrice > 0)?.UnitPrice ?? 0;
+        // Across characters one item keeps one price (unified pricing): another character's slot starts at the plan's.
+        if (price == 0 && session.Draft is { } draft && (retainer.Character is not null || HasOtherCharacter(draft)))
+            price = draft.Assignments.FirstOrDefault(a => a.ItemId == choice.ItemId && a.Quality == choice.Quality && a.UnitPrice > 0)?.UnitPrice ?? 0;
         Rewrite(retainer, picked, s => s.Assignment is { } a && a.ItemId == choice.ItemId && a.Quality == choice.Quality
             ? (false, null)
             : (true, new ListingSlotPlan(choice.ItemId, choice.ItemName, choice.Quality,
                 stack == 1 ? 1 : 0, price, s.Assignment?.Enabled ?? true)));
     }
+
+    private static bool HasOtherCharacter(ListingPlanDraft draft) =>
+        draft.Assignments.Any(a => !ListingPlanCatalog.SameCharacter(a.EffectiveOwner(draft.Owner), draft.Owner));
 
     /// <summary>
     /// Applies one bulk edit. Every selected planned slot is passed through the rewrite (changed
@@ -845,7 +997,7 @@ internal sealed class ListingWorkspace
             else if (currentPlan is not null) rewrites.Add((slot.Key, currentPlan));
             else untouched.Add(slot.Key);
         }
-        if (!changed || session.RewriteSlots(retainer.RetainerId, retainer.RetainerName, rewrites) is not { } moved) return;
+        if (!changed || session.RewriteSlots(retainer.RetainerId, retainer.RetainerName, rewrites, retainer.Character) is not { } moved) return;
         slotSelection.Clear();
         foreach (var key in untouched.Concat(moved))
             slotSelection.SetSelected(key, true);
@@ -874,7 +1026,7 @@ internal sealed class ListingWorkspace
             () => _ = navigation.ReturnToRetainerListAsync(), "Ready");
     }
 
-    private void ResolveChoices(QuartermasterRuntimeSnapshot runtime, ulong retainer, DalamudSuggestionInputState input)
+    private void ResolveChoices(QuartermasterRuntimeSnapshot runtime, ulong retainer, BrowserProjection browser, DalamudSuggestionInputState input)
     {
         var query = input.Text.Trim().ToLowerInvariant();
         if (choiceCache.TryGetValue(retainer, out var cached) && cached.Query == query && cached.Revision == runtime.Revision)
@@ -885,7 +1037,7 @@ internal sealed class ListingWorkspace
             if (catalogs.Count >= 32) catalogs.Clear();
             catalogs[query] = catalog = query.Length >= 2 ? searchItems(query, 64) : [];
         }
-        choices = BuildAddChoices(query, retainer, runtime.Browser, catalog, session.CanBeHq, listability);
+        choices = BuildAddChoices(query, retainer, browser, catalog, session.CanBeHq, listability);
         choiceCache[retainer] = (query, runtime.Revision, choices);
     }
 

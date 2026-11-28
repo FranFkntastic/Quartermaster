@@ -266,12 +266,8 @@ internal sealed class ListingMarketView
             ImGui.EndDisabled();
             if ((enter || set) && ListingPlanInput.Commit(input, ListingPlanInput.MaxUnitPrice) is var value and > 0)
             {
-                foreach (var r in projected!)
-                {
-                    var edits = r.Slots.Where(s => s.Assignment is { } a && a.ItemId == pair.ItemId && a.Quality == quality && a.UnitPrice != value)
-                        .Select(s => (s.Key, (ListingSlotPlan?)(ListingSlotPlan.Of(s.Assignment!) with { Price = value }))).ToArray();
-                    if (edits.Length > 0) session.RewriteSlots(r.RetainerId, r.RetainerName, edits);
-                }
+                // One item price for the whole plan: every character's slots of this item move together.
+                session.SetItemUnitPrice(pair.ItemId, quality, value);
                 ImGui.CloseCurrentPopup();
             }
         }
