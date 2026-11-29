@@ -246,11 +246,50 @@ public sealed record Shipment(Guid Line, uint Item, string Name, bool Hq, int Un
 /// run's carrier has no pickup leg: the carrier's own units are claimed into custody and delivered (its Pickup
 /// is its Dropoff).
 /// </summary>
+/// <param name="Deliveries">A trip that drops one pickup off with several destinations: each drop-off in delivery order,
+/// its manifest the part of <paramref name="Manifest"/> bound for it. Destination and Dropoff then mirror the last one.
+/// Default (and omitted from the journal) for a trip with one destination, which reads exactly as before.</param>
 public sealed record CourierTrip(OwnerScope Source, OwnerScope Destination, MeetingBell Pickup, MeetingBell Dropoff,
-    ImmutableArray<Shipment> Manifest)
+    ImmutableArray<Shipment> Manifest,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ImmutableArray<CourierDropoff> Deliveries = default)
 {
     internal bool Local => CourierPlanner.Exact(Source, Destination);
+
+    /// <summary>Every drop-off of the trip in delivery order: <see cref="Deliveries"/>, or the trip's one destination.</summary>
+    public ImmutableArray<CourierDropoff> AllDeliveries() =>
+        Deliveries.IsDefaultOrEmpty ? [new(Destination, Dropoff, Manifest)] : Deliveries;
+
+    /// <summary>The drop-off a step names (<see cref="CourierStep.Dropoff"/>); the trip's one destination when it has one.</summary>
+    internal CourierDropoff DropoffAt(int dropoff)
+    {
+        var all = AllDeliveries();
+        return dropoff >= 0 && dropoff < all.Length ? all[dropoff]
+            : throw new CourierFault(CourierOutcome.Failed, "ScheduleShapeMismatch", $"Trip has no drop-off {dropoff} (it has {all.Length}).");
+    }
+
+    /// <summary>
+    /// This trip carrying only <paramref name="batch"/> (a bag-slot split): each drop-off keeps the stacks bound for its
+    /// destination, those left with none are dropped, and a trip left with one destination becomes a plain trip to it.
+    /// </summary>
+    internal CourierTrip Carrying(ImmutableArray<Shipment> batch)
+    {
+        if (Deliveries.IsDefaultOrEmpty)
+            return this with { Manifest = batch };
+        ImmutableArray<CourierDropoff> kept = [.. Deliveries
+            .Select(d => d with { Manifest = [.. batch.Where(s => CourierPlanner.Exact(s.Destination, d.Destination))] })
+            .Where(d => !d.Manifest.IsEmpty)];
+        if (kept.IsEmpty || kept.Sum(d => d.Manifest.Length) != batch.Length)
+            throw new CourierFault(CourierOutcome.Failed, "ScheduleShapeMismatch", "A split trip's stacks do not all belong to one of its drop-offs.");
+        var last = kept[^1];
+        return this with
+        {
+            Destination = last.Destination, Dropoff = last.Dropoff, Manifest = batch,
+            Deliveries = kept.Length == 1 ? default : kept,
+        };
+    }
 }
+/// <summary>One drop-off of a trip with several destinations: who receives, where, and the stacks bound for it.</summary>
+public sealed record CourierDropoff(OwnerScope Destination, MeetingBell Dropoff, ImmutableArray<Shipment> Manifest);
 public sealed record Refusal(Guid Line, string Name, string Code, string? Source=null, string? Destination=null);
 /// <summary>
 /// Destination-side consolidation for one line: once its units are delivered, gather the item's

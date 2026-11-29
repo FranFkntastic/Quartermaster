@@ -182,6 +182,8 @@ public sealed class CourierIpcService
             {
                 schema = StatusSchema,
                 providerInstanceId,
+                // SubmitCourierTransfer accepts extraDeliveries: one pickup dropped off with several destinations in one run.
+                supportsMultiDropoff = true,
                 loggedIn,
                 carrier,
                 bridge = bridgeView,
@@ -296,12 +298,22 @@ public sealed class CourierIpcService
             .Append('|').Append(N((long)(request.Destination?.LocalContentId ?? 0))).Append('|').Append(N(request.Destination?.HomeWorldId ?? 0))
             .Append('|').Append(N(request.GilAmount))
             .Append('|').Append(request.ReturnOwner ? '1' : '0').Append(request.ReturnDestinationHome ? '1' : '0').Append(request.ReturnCarrier ? '1' : '0');
-        foreach (var item in (request.Items ?? []).GroupBy(i => (i.ItemId, i.IsHq, i.RetainerId)).OrderBy(g => g.Key.ItemId).ThenBy(g => g.Key.IsHq).ThenBy(g => g.Key.RetainerId))
+        void Items(IReadOnlyList<CourierTransferRequestItem>? items)
         {
-            canonical.Append('|').Append(N(item.Key.ItemId)).Append('|').Append(item.Key.IsHq ? '1' : '0').Append('|').Append(N(item.Sum(i => (long)i.Quantity)));
-            // Absent before retainer targets existed: a request without them hashes exactly as it always did.
-            if (item.Key.RetainerId is { } retainer)
-                canonical.Append("|r").Append(retainer.ToString(CultureInfo.InvariantCulture));
+            foreach (var item in (items ?? []).GroupBy(i => (i.ItemId, i.IsHq, i.RetainerId)).OrderBy(g => g.Key.ItemId).ThenBy(g => g.Key.IsHq).ThenBy(g => g.Key.RetainerId))
+            {
+                canonical.Append('|').Append(N(item.Key.ItemId)).Append('|').Append(item.Key.IsHq ? '1' : '0').Append('|').Append(N(item.Sum(i => (long)i.Quantity)));
+                // Absent before retainer targets existed: a request without them hashes exactly as it always did.
+                if (item.Key.RetainerId is { } retainer)
+                    canonical.Append("|r").Append(retainer.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+        Items(request.Items);
+        // Absent before further destinations existed: a single-destination request hashes exactly as it always did.
+        foreach (var extra in (request.ExtraDeliveries ?? []).OrderBy(x => x.Destination?.LocalContentId ?? 0).ThenBy(x => x.Destination?.HomeWorldId ?? 0))
+        {
+            canonical.Append("|d").Append(N((long)(extra.Destination?.LocalContentId ?? 0))).Append('|').Append(N(extra.Destination?.HomeWorldId ?? 0));
+            Items(extra.Items);
         }
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToString()))).ToLowerInvariant();
     }
@@ -368,6 +380,14 @@ public sealed class CourierIpcService
         if (source == null || destination == null)
             return Ack(requestId, null, "rejected", "OutsideClientRoster",
                 "The destination, and a source other than the carrier, must be characters of this client's service account.");
+        var extras = ImmutableArray.CreateBuilder<CourierTransferDelivery>();
+        foreach (var extra in request.ExtraDeliveries ?? [])
+        {
+            if (Roster(extra.Destination) is not { } further)
+                return Ack(requestId, null, "rejected", "OutsideClientRoster",
+                    $"Every further destination must be a character of this client's service account ({extra.Destination?.CharacterName ?? "unknown"} is not).");
+            extras.Add(new(further, [.. (extra.Items ?? []).Select(i => new CourierTransferItem(i.ItemId, i.ItemName, i.IsHq, i.Quantity, i.RetainerId))]));
+        }
         var live = localBags();
         var carrierPeer = CarrierPeer(cfg);
         if (carrierPeer?.CarrierOptIn == false)
@@ -382,8 +402,8 @@ public sealed class CourierIpcService
                 $"{initiator.CharacterName} is not paired as an owner on {cfg.Carrier!.CharacterName}'s Quartermaster Courier settings.");
         var order = new CourierTransferOrder(source, destination, request.GilAmount,
             [.. (request.Items ?? []).Select(i => new CourierTransferItem(i.ItemId, i.ItemName, i.IsHq, i.Quantity, i.RetainerId))],
-            request.ReturnDestinationHome, requestId);
-        var named = order.Items.Any(i => i.RetainerId != null);
+            request.ReturnDestinationHome, requestId, extras.Count == 0 ? default : extras.ToImmutable());
+        var named = order.Items.Any(i => i.RetainerId != null) || extras.Any(x => x.Items.Any(i => i.RetainerId != null));
         var (plan, refusal) = CourierTransferPlanner.Build(order, cfg, carrierPeer?.Bags, live, metadata, worldRegion, bridge(),
             named ? locations?.Invoke() : null, retainerName);
         if (refusal != null || plan == null)
@@ -398,9 +418,12 @@ public sealed class CourierIpcService
         launched = (requestId, run, hash);
         var gil = plan.Trips.SelectMany(t => t.Manifest).Where(s => s.IsGil).Sum(s => (long)s.Units);
         var stacks = plan.Trips.SelectMany(t => t.Manifest).Count(s => !s.IsGil);
+        // Every destination in delivery order (the first trip's drop-offs; the order's own destination is last).
+        var receivers = extras.Count == 0 ? destination.CharacterName
+            : string.Join(", ", plan.Trips.SelectMany(t => t.AllDeliveries()).Select(d => d.Destination.CharacterName).Distinct(StringComparer.Ordinal));
         return Ack(requestId, run, "accepted", null, fromCarrier
-            ? $"{source.CharacterName} → {destination.CharacterName}: {gil:N0} gil, {stacks} stack(s) from the carrier's bags via {plan.Trips[^1].Dropoff.Label}."
-            : $"{source.CharacterName} → {destination.CharacterName}: {gil:N0} gil, {stacks} stack(s) in {plan.Trips.Length} trip(s) via " +
+            ? $"{source.CharacterName} → {receivers}: {gil:N0} gil, {stacks} stack(s) from the carrier's bags via {plan.Trips[^1].Dropoff.Label}."
+            : $"{source.CharacterName} → {receivers}: {gil:N0} gil, {stacks} stack(s) in {plan.Trips.Length} trip(s) via " +
               $"{plan.Trips[0].Pickup.Label} / {plan.Trips[^1].Dropoff.Label}.");
     }
 

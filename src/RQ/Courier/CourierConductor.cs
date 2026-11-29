@@ -18,7 +18,10 @@ public enum CourierPhase
     // A trip whose source is the carrier itself: the carrier's own units enter the run's custody in place of a pickup leg.
     Claim
 }
-public sealed record CourierStep(CourierPhase Phase, int Trip, ImmutableArray<Shipment> Batch);
+/// <param name="Dropoff">Which of the trip's drop-offs (<see cref="CourierTrip.AllDeliveries"/>) a destination step serves:
+/// always 0 for a trip with one destination, and omitted from the journal then.</param>
+public sealed record CourierStep(CourierPhase Phase, int Trip, ImmutableArray<Shipment> Batch,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)] int Dropoff = 0);
 /// <param name="RetainerBefore">Legacy single-stack placement baseline; batched placement settles from the journal and bags.</param>
 /// <param name="PlacementOperation">Consolidation's operation id (and a legacy single-stack placement's).</param>
 /// <param name="PlacementOperations">A batched Retrieve/Deposit's journaled operations, in dispatch order
@@ -220,11 +223,14 @@ public sealed class CourierConductor
         for (int i = 0; i < r.Plan.Trips.Length; i++)
         {
             var trip = r.Plan.Trips[i];
+            var deliveries = trip.AllDeliveries();
             // One bell session per side and one trade per hand-off: the placement port and the trade
             // runner both work through the whole trip manifest without leaving the bell or the trade.
             // Retrieve and Deposit stay even for bag-only manifests: they verify bag stock, Retrieve
             // anchors the bag-slot split and Deposit credits delivery.
             // A local trip is the owner's own withdrawal and deposit at its bell: no carrier, no trade.
+            // A trip with several drop-offs hands the whole pickup out once, then visits each destination in turn:
+            // each meets the carrier, takes its own part in and stows it, before the next is switched to.
             if (FromCarrier(r, trip))
             {
                 // The carrier is the source: no pickup leg. Once both sides are at the drop-off, its own units are
@@ -239,18 +245,29 @@ public sealed class CourierConductor
                 yield return new(CourierPhase.EnsureSource, i, []);
                 yield return new(CourierPhase.Retrieve, i, trip.Manifest);
             }
-            if (!trip.Local && !FromCarrier(r, trip))
+            var carried = !trip.Local && !FromCarrier(r, trip);
+            if (carried)
             {
                 yield return new(CourierPhase.CarrierToSource, i, []);
                 yield return new(CourierPhase.HandOut, i, trip.Manifest);
-                yield return new(CourierPhase.SwitchToDestination, i, []);
-                yield return new(CourierPhase.CarrierToDestination, i, []);
-                yield return new(CourierPhase.HandIn, i, trip.Manifest);
             }
-            yield return new(CourierPhase.Deposit, i, trip.Manifest);
-            if (r.Plan.Consolidations.Any(c => CourierPlanner.Exact(c.Destination, trip.Destination)) &&
-                !r.Plan.Trips.Skip(i + 1).Any(later => CourierPlanner.Exact(later.Destination, trip.Destination)))
-                yield return new(CourierPhase.Consolidate, i, []);
+            for (var d = 0; d < deliveries.Length; d++)
+            {
+                var drop = deliveries[d];
+                // A trip with one destination delivers its whole manifest, exactly as before drop-offs were listed.
+                var batch = deliveries.Length == 1 ? trip.Manifest : drop.Manifest;
+                if (carried)
+                {
+                    yield return new(CourierPhase.SwitchToDestination, i, [], d);
+                    yield return new(CourierPhase.CarrierToDestination, i, [], d);
+                    yield return new(CourierPhase.HandIn, i, batch, d);
+                }
+                yield return new(CourierPhase.Deposit, i, batch, d);
+                if (r.Plan.Consolidations.Any(c => CourierPlanner.Exact(c.Destination, drop.Destination)) &&
+                    !deliveries.Skip(d + 1).Any(later => CourierPlanner.Exact(later.Destination, drop.Destination)) &&
+                    !r.Plan.Trips.Skip(i + 1).Any(later => later.AllDeliveries().Any(x => CourierPlanner.Exact(x.Destination, drop.Destination))))
+                    yield return new(CourierPhase.Consolidate, i, [], d);
+            }
         }
         // A destination left at a bridge off its home world goes home before the closing returns.
         if (r.Plan.ReturnDestinationHome && r.Plan.Trips.Length > 0 && r.Plan.Trips[^1] is { } last &&
@@ -829,6 +846,8 @@ public sealed class CourierConductor
                 if (!carrierless) (trade as ICourierHoldPort)?.CheckHold();
                 if (stop) throw new CourierFault(CourierOutcome.Cancelled, "StopRequested", "Stopped at verified checkpoint.");
                 var s = steps[r.Cursor]; var t = r.Plan.Trips[s.Trip];
+                // The drop-off a destination step serves: the trip's one destination unless it has several.
+                var at = t.DropoffAt(s.Dropoff);
                 bool ownerOnly = s.Phase is CourierPhase.EnsureSource or CourierPhase.Retrieve or CourierPhase.Deposit
                     or CourierPhase.Consolidate or CourierPhase.ReturnOwner or CourierPhase.ReturnDestinationHome;
                 // CarrierToSource and ReturnCarrier settle the move themselves; any other carrier step needs it settled first.
@@ -857,12 +876,13 @@ public sealed class CourierConductor
                         throw new CourierFault(CourierOutcome.Failed, "BagSlotLimit", "No free slot for the next trip.");
                     if (slotted > room || retrieved > owner.FreeSlots)
                     {
-                        var split = CourierPlanner.Pack(t.Manifest, room, owner.FreeSlots).Select(b => t with { Manifest = b }).ToArray();
+                        // Each split trip keeps only the drop-offs its stacks are bound for.
+                        var split = CourierPlanner.Pack(t.Manifest, room, owner.FreeSlots).Select(t.Carrying).ToArray();
                         r.Plan = r.Plan with { Trips = r.Plan.Trips.RemoveAt(s.Trip).InsertRange(s.Trip, split) };
                         // Previous trips may have dynamic hand-in batches; only replace the unstarted suffix.
                         var remaining = Steps(r).SkipWhile(x => x.Trip != s.Trip).Skip(1);
                         steps = r.Schedule = [.. steps.Take(r.Cursor), .. remaining];
-                        s = steps[r.Cursor]; t = r.Plan.Trips[s.Trip]; store.Save(r);
+                        s = steps[r.Cursor]; t = r.Plan.Trips[s.Trip]; at = t.DropoffAt(s.Dropoff); store.Save(r);
                     }
                 }
                 // Gil is fresh-checked against both caps before any of it is traded: the source must carry it and
@@ -905,8 +925,8 @@ public sealed class CourierConductor
                         // Hand in what fits, stow it in one bell session, then hand in the rest.
                         var deposits = DepositsFor(steps, r.Cursor, s.Batch);
                         ImmutableArray<Shipment> head = ordered[..count], tail = ordered[count..];
-                        steps = r.Schedule = [..steps.Take(r.Cursor), s with {Batch=head}, new(CourierPhase.Deposit, s.Trip, head),
-                            s with {Batch=tail}, new(CourierPhase.Deposit, s.Trip, tail), ..steps.Skip(r.Cursor+1+deposits)];
+                        steps = r.Schedule = [..steps.Take(r.Cursor), s with {Batch=head}, new(CourierPhase.Deposit, s.Trip, head, s.Dropoff),
+                            s with {Batch=tail}, new(CourierPhase.Deposit, s.Trip, tail, s.Dropoff), ..steps.Skip(r.Cursor+1+deposits)];
                         s = steps[r.Cursor]; store.Save(r);
                     }
                 }
@@ -933,7 +953,7 @@ public sealed class CourierConductor
                 if (s.Phase is CourierPhase.Retrieve or CourierPhase.CarrierToSource or CourierPhase.HandOut &&
                     !CourierPlanner.Exact(owner.Character, t.Source) ||
                     s.Phase is CourierPhase.Deposit or CourierPhase.CarrierToDestination or CourierPhase.HandIn or CourierPhase.Consolidate &&
-                    !CourierPlanner.Exact(owner.Character, t.Destination)) throw Fault("OwnerIdentityMismatch", owner.Character.CharacterName);
+                    !CourierPlanner.Exact(owner.Character, at.Destination)) throw Fault("OwnerIdentityMismatch", owner.Character.CharacterName);
                 if (stop) throw new CourierFault(CourierOutcome.Cancelled,"StopRequested","Stopped before dispatch.");
                 // Placement needs no retainer baseline: a resume settles it from the journal and the bags.
                 // At bounds the owner's own placements a resume may attribute to a hand-in (DeliveredThenPlaced).
@@ -962,23 +982,31 @@ public sealed class CourierConductor
                         await Switch(t.Source, t.Pickup.World); await Meet(t.Pickup); break;
                     case CourierPhase.SwitchToDestination:
                         // Both legs are authorized by this single persisted rendezvous intent.
+                        // A later drop-off of a trip with several follows the previous destination, not the pickup: the
+                        // owner switches straight from that destination and the carrier travels on from its bell.
+                        var previous = s.Dropoff > 0 ? t.DropoffAt(s.Dropoff - 1) : null;
                         async Task OwnerToDestination()
                         {
                             // A source met at a bridge off its home world goes home first, alongside the carrier's travel,
                             // so it is never left on a visited data center. A resumed step whose switch already ran skips it.
-                            if (t.Pickup.World != t.Source.HomeWorldId && CourierPlanner.Exact(owner.Character, t.Source))
+                            if (previous == null && t.Pickup.World != t.Source.HomeWorldId && CourierPlanner.Exact(owner.Character, t.Source))
                                 await calls.Call("SourceReturnHome", Deadline.DataCenterSeconds, worlds.ReturnHomeAsync);
-                            await Switch(t.Destination, t.Dropoff.World); await Meet(t.Dropoff);
+                            // An earlier destination of the trip met at a bridge goes home too, when the run sends destinations home.
+                            if (previous != null && r.Plan.ReturnDestinationHome && previous.Dropoff.World != previous.Destination.HomeWorldId &&
+                                CourierPlanner.Exact(owner.Character, previous.Destination))
+                                await calls.Call("DestinationReturnHome", Deadline.DataCenterSeconds, worlds.ReturnHomeAsync);
+                            await Switch(at.Destination, at.Dropoff.World); await Meet(at.Dropoff);
                         }
+                        var from = previous?.Dropoff ?? t.Pickup;
                         // An owner leg that faults stops the carrier instead of waiting out its travel deadline. A carrier
                         // that is itself the source was never at a pickup: it always travels (arriving at once if already there).
-                        await await FirstFaultCancelsOther(r, OwnerToDestination(), !FromCarrier(r, t) && t.Pickup.SamePlace(t.Dropoff) ? null :
-                            Send(r, CourierCommand.Travel, t.Destination, [], t.Dropoff,id:intent.Id), "SwitchToDestination"); break;
+                        await await FirstFaultCancelsOther(r, OwnerToDestination(), !FromCarrier(r, t) && from.SamePlace(at.Dropoff) ? null :
+                            Send(r, CourierCommand.Travel, at.Destination, [], at.Dropoff,id:intent.Id), "SwitchToDestination"); break;
                     case CourierPhase.Claim:
                         // The carrier's own units enter this run's custody; nothing moves. A refused claim whose absence
                         // the carrier's ledger proves leaves nothing pending, so a resume claims anew; otherwise the
                         // intent stays and a resume re-sends it under the same id.
-                        try { finished = await Send(r, CourierCommand.Claim, t.Destination, s.Batch, id: intent.Id); }
+                        try { finished = await Send(r, CourierCommand.Claim, at.Destination, s.Batch, id: intent.Id); }
                         catch (CourierFault refused) when (refused.Outcome == CourierOutcome.Failed)
                         {
                             var unknown = refused.Code == "UnknownCommand";
@@ -1046,7 +1074,7 @@ public sealed class CourierConductor
                             }));
                         break;
                     case CourierPhase.Consolidate:
-                        await ConsolidateAsync(r, intent, t.Destination, owner.Character, lease!);
+                        await ConsolidateAsync(r, intent, at.Destination, owner.Character, lease!);
                         break;
                     case CourierPhase.ReturnCarrier when carrierless:
                         break;
@@ -1120,12 +1148,13 @@ public sealed class CourierConductor
                 if(s.Phase==CourierPhase.Deposit)
                     foreach(var shipped in s.Batch)r.Delivered[shipped.Line]=checked(r.Delivered.GetValueOrDefault(shipped.Line)+shipped.Units);
                 r.Pending = null; r.Cursor++; store.Save(r);
-                // The trip's last hand-in frees the carrier (a bag-slot split leaves custody for the next one): it sets
-                // out for the next trip's pickup, or home, while the owner deposits, consolidates and returns.
+                // The trip's last hand-in frees the carrier (a bag-slot split leaves custody for the next one, and so does
+                // every drop-off of a trip with several but its last, whose next destination step moves the carrier on): it
+                // sets out for the next trip's pickup, or home, while the owner deposits, consolidates and returns.
                 if (s.Phase == CourierPhase.HandIn && r.Custody.IsEmpty && r.CarrierMove == null && !stop)
                 {
                     CourierCarrierMove? next = Carried(r, s.Trip, 1) is { } following
-                        ? !following.Pickup.SamePlace(t.Dropoff)
+                        ? !following.Pickup.SamePlace(at.Dropoff)
                             ? new(Guid.NewGuid(), CourierCommand.Travel, following.Source, following.Pickup) : null
                         : steps.Skip(r.Cursor).Any(x => x.Phase == CourierPhase.ReturnCarrier)
                             ? new(Guid.NewGuid(), CourierCommand.ReturnHome, r.Start, null, Detach: true) : null;
@@ -1549,7 +1578,7 @@ public sealed class CourierConductor
         if (placed.Count > 0)
         {
             var deposits = DepositsFor(r.Schedule, r.Cursor, batch);
-            ImmutableArray<CourierStep> remaining = kept.Count == 0 ? [] : [new(CourierPhase.Deposit, u.Action.Trip, [.. kept])];
+            ImmutableArray<CourierStep> remaining = kept.Count == 0 ? [] : [new(CourierPhase.Deposit, u.Action.Trip, [.. kept], u.Action.Dropoff)];
             r.Schedule = [.. r.Schedule.Take(r.Cursor + 1), .. remaining, .. r.Schedule.Skip(r.Cursor + 1 + deposits)];
             foreach (var x in placed) r.Delivered[x.Line] = checked(r.Delivered.GetValueOrDefault(x.Line) + x.Units);
         }
@@ -1679,9 +1708,9 @@ public sealed class CourierConductor
             var action=uncertain.Action;
             var after=r.Cursor+1+(sign==1 ? DepositsFor(r.Schedule,r.Cursor,action.Batch) : 0);
             var next=new List<CourierStep>();
-            if(sign==1)next.Add(new(CourierPhase.Deposit,action.Trip,moved));
+            if(sign==1)next.Add(new(CourierPhase.Deposit,action.Trip,moved,action.Dropoff));
             next.Add(action with {Batch=rest});
-            if(sign==1)next.Add(new(CourierPhase.Deposit,action.Trip,rest));
+            if(sign==1)next.Add(new(CourierPhase.Deposit,action.Trip,rest,action.Dropoff));
             r.Schedule=[..r.Schedule.Take(r.Cursor),..next,..r.Schedule.Skip(after)];
             warning($"{r.Run}/{uncertain.Id} HandOffSettledPartial: {Describe(moved)} moved; {Describe(rest)} still to {(sign==1?"hand in":"hand out")}.");
         }
