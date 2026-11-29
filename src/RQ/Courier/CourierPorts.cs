@@ -56,9 +56,14 @@ public enum CourierCommand { Status, Travel, Receive, Send, Confirm, ReturnHome,
     // Settles a hand-in from the carrier's own completed send alone, for an owner whose receive cannot prove it.
     SettleSent }
 public sealed record TradeEvidence(InventoryView Before, InventoryView After);
+/// <param name="Detach">On a <see cref="CourierCommand.ReturnHome"/> sent once the run's custody is proven empty: the carrier
+/// answers as soon as it sets off with an empty ledger and travels home in the background, so the owner's Finish need not
+/// wait for the journey. Omitted when false, so other messages (and their step fingerprints) are unchanged; a carrier built
+/// before it ignores it and answers once home, as before.</param>
 public sealed record CourierMessage(int Version, Guid Run, Guid Step, CourierCommand Command, OwnerScope Owner,
     OwnerScope Partner, OwnerScope Carrier, ImmutableArray<Shipment> Manifest, MeetingBell? Bell = null,
-    Guid? ConfirmStep = null, TradeEvidence? OwnerEvidence = null, string? RunKey = null, [property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] InventoryView? CarrierBaseline=null);
+    Guid? ConfirmStep = null, TradeEvidence? OwnerEvidence = null, string? RunKey = null, [property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] InventoryView? CarrierBaseline=null,
+    [property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)] bool Detach=false);
 public sealed record CourierReceipt(Guid Run, Guid Step, InventoryView? Bags = null, TradeEvidence? Evidence = null,
     ImmutableArray<Shipment> Custody = default, Guid? Unconfirmed = null, Guid? LastConfirmed = null, Guid? ActiveRun = null);
 /// <summary>A carrier step's progress; <paramref name="Waiting"/> names what a <see cref="CourierTradeStart.Preparing"/> heartbeat waits on.</summary>

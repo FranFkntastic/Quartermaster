@@ -112,7 +112,10 @@ public static class CourierClearSource
     public const string Ipc = "ipc";
     public const string Replace = "replace";
 }
-public sealed record CourierCarrierMove(Guid Id, CourierCommand Command, OwnerScope Partner, MeetingBell? Bell);
+/// <param name="Detach">A return home sent with empty custody (<see cref="CourierMessage.Detach"/>): once it is dispatched the
+/// carrier counts as away for the rest of the run, so the owner sends it nothing but Finish (it may still be travelling).</param>
+public sealed record CourierCarrierMove(Guid Id, CourierCommand Command, OwnerScope Partner, MeetingBell? Bell,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)] bool Detach = false);
 /// <summary>A run an IPC request started, as the request index keeps it (and the current journal projects).</summary>
 /// <param name="Untouched">The run provably moved nothing, so its request may run again.</param>
 public sealed record CourierRequestRecord(Guid Run, string RequestId, string State, string Code, string Detail, string? Hash, bool Untouched, DateTimeOffset At)
@@ -544,10 +547,10 @@ public sealed class CourierConductor
     // Only a read taken before a step dispatches anything is an observation; one after a step keeps a timeout unverified.
     private Task<InventoryView> Observe(bool observation = false) => calls.Call("OwnerBags", 15, inventory.ObserveAsync, observation);
     private async Task<CourierReceipt> Send(CourierJournal r, CourierCommand type, OwnerScope partner, ImmutableArray<Shipment> manifest,
-        MeetingBell? bell = null, Guid? id = null, Guid? confirm = null, TradeEvidence? evidence = null, Action<CourierReceipt>? cancelled = null,InventoryView? carrierBaseline=null)
+        MeetingBell? bell = null, Guid? id = null, Guid? confirm = null, TradeEvidence? evidence = null, Action<CourierReceipt>? cancelled = null,InventoryView? carrierBaseline=null,bool detach=false)
     {
         var step = id ?? Guid.NewGuid();
-        var message = new CourierMessage(bell?.Ward != null ? 2 : 1, r.Run, step, type, r.Start, partner, r.Settings.Carrier!, manifest, bell, confirm, evidence,r.RunKey,carrierBaseline);
+        var message = new CourierMessage(bell?.Ward != null ? 2 : 1, r.Run, step, type, r.Start, partner, r.Settings.Carrier!, manifest, bell, confirm, evidence,r.RunKey,carrierBaseline,detach);
         var reply = await calls.Call("Peer" + type, Deadline.PeerSeconds(bell, type, manifest), async d =>
         {
             var result = await peer.SendAsync(message, d);
@@ -600,10 +603,16 @@ public sealed class CourierConductor
         // The carrier's gate serializes its commands, so while it travels in the background the owner sends it
         // nothing: owner-only steps reuse the last verified carrier snapshot (its custody cannot change in transit).
         Task<CourierReceipt>? carrierMove = null;
-        bool Moving() => carrierMove is { IsCompleted: false };
+        // A detached return home answers once the carrier sets off, then it travels on alone: from its dispatch to the run's
+        // end the carrier counts as away, so the owner reads no carrier bags (it may be mid data-center travel) and sends
+        // it nothing but Finish, which it takes while travelling. A carrier that ignores Detach answers once home; it is
+        // still treated as away, which only reuses the empty snapshot taken before it set off.
+        bool carrierAway = false;
+        bool Moving() => carrierMove is { IsCompleted: false } || carrierAway;
         Task<CourierReceipt> Dispatch(CourierCarrierMove move)
         {
-            var sent = Send(r, move.Command, move.Partner, [], move.Bell, id: move.Id);
+            if (move.Detach) carrierAway = true;
+            var sent = Send(r, move.Command, move.Partner, [], move.Bell, id: move.Id, detach: move.Detach);
             // Observed here as well, so a move abandoned by a failed run never raises an unobserved exception.
             _ = sent.ContinueWith(static x => _ = x.Exception, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
@@ -1052,7 +1061,7 @@ public sealed class CourierConductor
                                 // so it returns alongside the destination.
                                 if(!carrierless && r.CarrierMove==null && r.Custody.IsEmpty && status.Custody.IsEmpty && status.Unconfirmed==null &&
                                     steps.Skip(r.Cursor+1).Any(x=>x.Phase==CourierPhase.ReturnCarrier))
-                                    Launch(new(Guid.NewGuid(),CourierCommand.ReturnHome,r.Start,null));
+                                    Launch(new(Guid.NewGuid(),CourierCommand.ReturnHome,r.Start,null,Detach:true));
                                 await Switch(t.Destination);
                                 await calls.Call("DestinationReturnHome",Deadline.DataCenterSeconds,worlds.ReturnHomeAsync);
                             }
@@ -1061,12 +1070,18 @@ public sealed class CourierConductor
                                 // A run resumed here has not sent the carrier home yet: it returns alongside the owner.
                                 if(!carrierless && r.CarrierMove==null && r.Custody.IsEmpty && status.Custody.IsEmpty && status.Unconfirmed==null &&
                                     steps.Skip(r.Cursor+1).Any(x=>x.Phase==CourierPhase.ReturnCarrier))
-                                    Launch(new(Guid.NewGuid(),CourierCommand.ReturnHome,r.Start,null));
+                                    Launch(new(Guid.NewGuid(),CourierCommand.ReturnHome,r.Start,null,Detach:true));
                                 await Switch(r.Start);
                             }
                             // The carrier usually set off home after the last hand-in, while the owner stowed and returned.
+                            // A detached return's receipt says it set off with empty custody; it may still be travelling.
                             else if(await SettleMove() is not {Command:CourierCommand.ReturnHome})
-                                await Send(r,CourierCommand.ReturnHome,r.Start,[],id:intent.Id);
+                            {
+                                // Sent here (a resume, or no earlier departure): detached too when custody is proven empty.
+                                var detach=r.Custody.IsEmpty && status.Custody.IsEmpty && status.Unconfirmed==null;
+                                await Send(r,CourierCommand.ReturnHome,r.Start,[],id:intent.Id,detach:detach);
+                                if(detach)carrierAway=true;
+                            }
                         }
                         catch(CourierFault fault) when (!stop && !unloaded && fault.Outcome!=CourierOutcome.Cancelled &&
                             r.Custody.IsEmpty && status.Custody.IsEmpty && status.Unconfirmed==null &&
@@ -1113,7 +1128,7 @@ public sealed class CourierConductor
                         ? !following.Pickup.SamePlace(t.Dropoff)
                             ? new(Guid.NewGuid(), CourierCommand.Travel, following.Source, following.Pickup) : null
                         : steps.Skip(r.Cursor).Any(x => x.Phase == CourierPhase.ReturnCarrier)
-                            ? new(Guid.NewGuid(), CourierCommand.ReturnHome, r.Start, null) : null;
+                            ? new(Guid.NewGuid(), CourierCommand.ReturnHome, r.Start, null, Detach: true) : null;
                     if (next != null)
                     {
                         // The snapshot the owner-only steps reuse while the carrier is away.
