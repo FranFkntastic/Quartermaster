@@ -137,8 +137,8 @@ internal sealed class RetainerSaleHistoryVisit : IDisposable
             if (await WaitAsync(IsCommandMenuReady, CloseLimit, CancellationToken.None).ConfigureAwait(false))
                 return null;
 
-            // Stock teardown for the retainer's own windows, as Franthropy uses for the sale list.
-            await framework.RunOnTick(HideRetainerAgent).ConfigureAwait(false);
+            // One more stock close; never tear down the retainer agent from here.
+            await framework.RunOnTick(CloseHistoryWindow).ConfigureAwait(false);
             return await WaitAsync(IsCommandMenuReady, CloseLimit, CancellationToken.None).ConfigureAwait(false)
                 ? null
                 : $"the retainer command menu did not come back within {CloseLimit.TotalSeconds * 2:0}s of closing Sale History " +
@@ -185,16 +185,9 @@ internal sealed class RetainerSaleHistoryVisit : IDisposable
     private unsafe void CloseHistoryWindow()
     {
         var addon = gameGui.GetAddonByName<AtkUnitBase>(HistoryAddon, 1);
+        // Stock close (callback -1), the same path as pressing Escape; never Close(true) on retainer surfaces.
         if (addon != null && addon->IsVisible)
-            addon->Close(true);
-    }
-
-    private static unsafe void HideRetainerAgent()
-    {
-        var module = AgentModule.Instance();
-        var agent = module == null ? null : module->GetAgentByInternalId(AgentId.Retainer);
-        if (agent != null && agent->IsAgentActive())
-            agent->Hide();
+            addon->FireCallbackInt(-1);
     }
 
     private bool IsHistoryReady() => IsAddonReady(HistoryAddon);
