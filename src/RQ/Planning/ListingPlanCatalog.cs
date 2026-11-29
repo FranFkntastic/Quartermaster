@@ -802,6 +802,36 @@ public static class ListingPlanCatalog
         };
     }
 
+    /// <summary>The character whose retainer <paramref name="retainerId"/> is in <paramref name="plan"/>; null when no assignment names it.</summary>
+    public static OwnerScope? RetainerOwner(ListingPlan plan, ulong retainerId) =>
+        plan.Assignments.FirstOrDefault(assignment => assignment.RetainerId == retainerId)?.EffectiveOwner(plan.Owner);
+
+    /// <summary>
+    /// The slice of <paramref name="plan"/> that lists on one retainer, with the same id, revision, name and supply
+    /// sources: its owner is the retainer's character exactly as <see cref="ForCharacter"/> names it (so a market run's
+    /// plan checks pass on that character), its assignments are that retainer's (enabled or not), and its reserves are
+    /// the plan owner's reserves of the items that retainer lists (none on another character's retainer). A market run
+    /// over the slice restocks and reprices that retainer alone; the plan itself is never changed.
+    /// </summary>
+    public static ListingPlan ForRetainer(ListingPlan plan, ulong retainerId)
+    {
+        var character = RetainerOwner(plan, retainerId) ?? plan.Owner;
+        var isOwner = SameCharacter(character, plan.Owner);
+        var assignments = plan.Assignments.Where(assignment => assignment.RetainerId == retainerId).Select(Copy).ToList();
+        var items = assignments.Select(assignment => (assignment.ItemId, assignment.Quality)).ToHashSet();
+        return new ListingPlan
+        {
+            Id = plan.Id,
+            Revision = plan.Revision,
+            Owner = isOwner ? plan.Owner with { } : character with { },
+            Name = plan.Name,
+            UpdatedAtUtc = plan.UpdatedAtUtc,
+            Assignments = assignments,
+            Reserves = isOwner ? plan.Reserves.Where(reserve => items.Contains((reserve.ItemId, reserve.Quality))).Select(Copy).ToList() : [],
+            SupplySources = CopySupplySources(plan.SupplySources),
+        };
+    }
+
     /// <summary>
     /// Sets one item's unit price on every assignment of it at that quality, whichever character lists it, so two
     /// characters of one plan never drift apart on the same board. A row can still be given its own price afterwards.

@@ -306,7 +306,7 @@ public static class MultiCharacterMarketRunPlanner
     }
 
     /// <summary>The unfilled-listing part of <see cref="Need"/>: what the character's own stock leaves of its unfilled listings.</summary>
-    private static int ListingNeed(MarketRunEvaluation run, ListingItemKey key) =>
+    internal static int ListingNeed(MarketRunEvaluation run, ListingItemKey key) =>
         run.Find(key.ItemId, key.Quality) is { } item && item.UnfilledUnits.IsKnown && item.ReserveAfterRun.IsKnown
             ? Math.Max(0, item.UnfilledUnits.Value - item.ReserveAfterRun.Value)
             : 0;

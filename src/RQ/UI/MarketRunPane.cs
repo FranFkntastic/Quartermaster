@@ -39,6 +39,10 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
     private string? status;
     private bool reorganizeRetainers;
     private DateTime? startAfterSave;
+    // Set when the pending save-then-start restocks one retainer instead of running the whole plan.
+    private ulong? startAfterSaveRetainer;
+    // Each planned retainer's own slice, evaluated over the logged-in character's live projection; reset with the cache.
+    private readonly Dictionary<ulong, MarketRunEvaluation> retainerRuns = [];
     private IReadOnlyList<MarketRunItem> items = [];
     // Set only for a plan that lists on another character or names a supply source; null keeps the single-character pane.
     private MultiCharacterMarketRunPlan? multi;
@@ -73,6 +77,7 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         var key = (runtime.Revision, session.Version, DateTime.Today, reorganizeRetainers);
         if (cacheKey == key && ReferenceEquals(cachedDraft, draft)) return;
         cacheKey = key; cachedDraft = draft;
+        retainerRuns.Clear();
         var view = MarketRunPresentation.PlanView(draft);
         var plan = view;
         var local = view.Owner;
@@ -379,7 +384,8 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         ImGui.Dummy(new Vector2(0, 2));
         var good = outcome.State is "Completed";
         ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(good ? QuartermasterPalette.Green : QuartermasterPalette.Amber, $"{outcome.PlanName} · {outcome.State}");
+        var title = string.IsNullOrEmpty(outcome.RetainerName) ? outcome.PlanName : $"{outcome.PlanName} · {outcome.RetainerName}";
+        ImGui.TextColored(good ? QuartermasterPalette.Green : QuartermasterPalette.Amber, $"{title} · {outcome.State}");
         if (!string.IsNullOrWhiteSpace(outcome.Reason) && ImGui.IsItemHovered()) ImGui.SetTooltip(outcome.Reason);
         ImGui.SameLine();
         ImGui.TextDisabled(When(outcome.StartedAtUtc));
@@ -487,6 +493,52 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
 
     private static string Capitalize(string text) => text.Length == 0 ? text : char.ToUpperInvariant(text[0]) + text[1..];
 
+    /// <summary>
+    /// Why one retainer's on-the-fly restock cannot start now, as its button's tooltip; null when it can. A retainer of
+    /// the logged-in character is gated on its own slice's observations and work; another character's retainer is
+    /// evaluated once logged in on it, as Start run does.
+    /// </summary>
+    internal string? RetainerRunBlockReason(QuartermasterRuntimeSnapshot runtime, ListingPlanDraftSession session, ulong retainerId)
+    {
+        if (session.Draft is not { } draft) return "No Listing Plan is open.";
+        Update(runtime, session);
+        if (Executor is null || MultiCharacterRuns is null) return "Market runs are unavailable.";
+        var view = MarketRunPresentation.PlanView(draft);
+        if (ListingPlanCatalog.RetainerOwner(view, retainerId) is not { } owner) return "Nothing planned on this retainer.";
+        if (runtime.Owner.HasStableIdentity && ListingPlanCatalog.SameCharacter(owner, runtime.Owner))
+        {
+            if (!retainerRuns.TryGetValue(retainerId, out var slice))
+                retainerRuns[retainerId] = slice = MarketRunPlanner.Evaluate(
+                    MultiCharacterMarketRunExecutor.LocalRetainerSlice(view, retainerId, runtime.Owner), runtime.Browser);
+            if (!slice.IsComplete) return "Observations incomplete.";
+            if (session.IsDirty && session.Issues(runtime).Count > 0) return "The Listing Plan has problems to fix before it can be saved.";
+            if (!MarketRunExecutor.HasWork(slice, false)) return "Nothing to do.";
+        }
+        else if (session.IsDirty && session.Issues(runtime).Count > 0) return "The Listing Plan has problems to fix before it can be saved.";
+        if (startAfterSave is not null || !MultiCharacterRuns.CanStart) return "Automation busy.";
+        return null;
+    }
+
+    /// <summary>
+    /// Restocks one retainer of the active plan on the fly without changing the plan; pending edits are saved first,
+    /// as Start run saves them.
+    /// </summary>
+    internal void StartRetainer(QuartermasterRuntimeSnapshot runtime, ListingPlanDraftSession session, ulong retainerId)
+    {
+        status = null;
+        if (!session.IsDirty)
+        {
+            if (MultiCharacterRuns is { } runs && session.Draft is { } draft &&
+                ListingPlanCatalog.FindPlan(runtime.State, runtime.Owner, draft.PlanId) is { } plan)
+                _ = runs.RunRetainerAsync(plan, retainerId, session.IsDirty);
+            return;
+        }
+        session.Save(runtime);
+        if (session.IsDirty || session.Error is not null) return;
+        startAfterSave = DateTime.UtcNow;
+        startAfterSaveRetainer = retainerId;
+    }
+
     /// <summary>Start run saves the active plan's pending edits, then runs against that saved plan.</summary>
     private void Start(QuartermasterRuntimeSnapshot runtime, ListingPlanDraftSession session)
     {
@@ -502,27 +554,39 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         // A refused or conflicting save leaves the draft dirty and its error on the save bar.
         if (session.IsDirty || session.Error is not null) return;
         startAfterSave = DateTime.UtcNow;
+        startAfterSaveRetainer = null;
     }
 
     /// <summary>Runs once the runtime snapshot carries the plan revision Start run just saved.</summary>
     private void StartAfterSave(QuartermasterRuntimeSnapshot runtime, ListingPlanDraftSession session)
     {
         if (startAfterSave is not { } since) return;
+        var retainer = startAfterSaveRetainer;
         if (Executor is not { } executor || executor.IsRunning || MultiCharacterRuns is { IsRunning: true } || session.IsDirty || session.Error is not null)
         {
             startAfterSave = null;
+            startAfterSaveRetainer = null;
             return;
         }
         if (DateTime.UtcNow - since > StartAfterSaveTimeout)
         {
             startAfterSave = null;
-            status = "Plan saved; the run did not start. Press Start run again.";
+            startAfterSaveRetainer = null;
+            status = retainer is null
+                ? "Plan saved; the run did not start. Press Start run again."
+                : "Plan saved; the restock did not start. Press it again.";
             return;
         }
         if (session.Draft is not { } draft || ListingPlanCatalog.FindPlan(runtime.State, runtime.Owner, draft.PlanId) is not { } plan ||
             plan.Revision != draft.SourceRevision) return;
         startAfterSave = null;
+        startAfterSaveRetainer = null;
         Update(runtime, session);
+        if (retainer is { } id)
+        {
+            if (MultiCharacterRuns is { } runs) _ = runs.RunRetainerAsync(plan, id, session.IsDirty);
+            return;
+        }
         _ = Run(executor, plan, session.IsDirty, runtime);
     }
 
