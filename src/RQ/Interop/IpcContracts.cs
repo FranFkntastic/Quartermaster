@@ -142,6 +142,20 @@ public sealed record CourierTransferRequest
     public bool ReturnOwner { get; init; }
     public bool ReturnDestinationHome { get; init; }
     public bool ReturnCarrier { get; init; }
+    /// <summary>
+    /// Optional (GetCourierStatus <c>supportsMultiDropoff</c>): further roster destinations the same pickup is dropped off
+    /// with in one run, each with its own items (never gil, which goes to Destination). Destinations met on the carrier's
+    /// home world are visited first; Destination is always delivered last. Absent or empty: a single-destination transfer.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<CourierTransferDeliveryRequest>? ExtraDeliveries { get; init; }
+}
+
+/// <summary>One further destination of a multi-drop-off courier transfer and the items bound for it.</summary>
+public sealed record CourierTransferDeliveryRequest
+{
+    public CourierTransferCharacter? Destination { get; init; }
+    public IReadOnlyList<CourierTransferRequestItem>? Items { get; init; }
 }
 
 /// <summary>
