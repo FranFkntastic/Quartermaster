@@ -979,21 +979,27 @@ public sealed class CourierConductor
                             await SettleMove();
                         if (r.CarrierMove == null && Carried(r, s.Trip, -1)?.Dropoff.SamePlace(t.Pickup) != true)
                             Launch(new(Guid.NewGuid(), CourierCommand.Travel, t.Source, t.Pickup));
+                        if (s.Trip > 0 && r.Plan.ReturnDestinationHome &&
+                            r.Plan.Trips[s.Trip - 1].AllDeliveries()[^1] is { } priorDest &&
+                            priorDest.Dropoff.World != priorDest.Destination.HomeWorldId &&
+                            CourierPlanner.Exact(owner.Character, priorDest.Destination))
+                            await calls.Call("DestinationReturnHome", Deadline.DataCenterSeconds, worlds.ReturnHomeAsync);
                         await Switch(t.Source, t.Pickup.World); await Meet(t.Pickup); break;
                     case CourierPhase.SwitchToDestination:
                         // Both legs are authorized by this single persisted rendezvous intent.
                         // A later drop-off of a trip with several follows the previous destination, not the pickup: the
                         // owner switches straight from that destination and the carrier travels on from its bell.
                         var previous = s.Dropoff > 0 ? t.DropoffAt(s.Dropoff - 1) : null;
+                        var priorAcrossTrips = previous ?? (s.Trip > 0 && FromCarrier(r, t) ? r.Plan.Trips[s.Trip - 1].AllDeliveries()[^1] : null);
                         async Task OwnerToDestination()
                         {
                             // A source met at a bridge off its home world goes home first, alongside the carrier's travel,
                             // so it is never left on a visited data center. A resumed step whose switch already ran skips it.
                             if (previous == null && t.Pickup.World != t.Source.HomeWorldId && CourierPlanner.Exact(owner.Character, t.Source))
                                 await calls.Call("SourceReturnHome", Deadline.DataCenterSeconds, worlds.ReturnHomeAsync);
-                            // An earlier destination of the trip met at a bridge goes home too, when the run sends destinations home.
-                            if (previous != null && r.Plan.ReturnDestinationHome && previous.Dropoff.World != previous.Destination.HomeWorldId &&
-                                CourierPlanner.Exact(owner.Character, previous.Destination))
+                            // An earlier destination met at a bridge goes home too, when the run sends destinations home.
+                            if (priorAcrossTrips != null && r.Plan.ReturnDestinationHome && priorAcrossTrips.Dropoff.World != priorAcrossTrips.Destination.HomeWorldId &&
+                                CourierPlanner.Exact(owner.Character, priorAcrossTrips.Destination))
                                 await calls.Call("DestinationReturnHome", Deadline.DataCenterSeconds, worlds.ReturnHomeAsync);
                             await Switch(at.Destination, at.Dropoff.World); await Meet(at.Dropoff);
                         }

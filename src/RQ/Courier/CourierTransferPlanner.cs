@@ -172,8 +172,19 @@ public static class CourierTransferPlanner
         var last = ordered[^1];
         var whole = new CourierTrip(source, last.Who, pickup!, last.Bell, [.. all],
             ordered.Count == 1 ? default : [.. ordered.Select((d, at) => new CourierDropoff(d.Who, d.Bell, [.. stacksFor[at]]))]);
-        var trips = CourierPlanner.Pack(all, Math.Max(1, carrier.FreeSlots), int.MaxValue)
-            .Select(whole.Carrying).ToImmutableArray();
+        var packed = CourierPlanner.Pack(all, Math.Max(1, carrier.FreeSlots), int.MaxValue).ToList();
+        // Gil takes no bag slot and Pack puts it in batch 0; when the primary only receives gil and extras span
+        // multiple trips, keep that gil in the final batch so the run still finishes on the primary destination.
+        if (packed.Count > 1 && ordered.Count > 1 && stacksFor[^1].All(s => s.IsGil))
+        {
+            var primaryGil = packed[0].Where(s => s.IsGil).ToList();
+            if (primaryGil.Count > 0 && packed[0].Count > primaryGil.Count)
+            {
+                packed[0] = [.. packed[0].Where(s => !s.IsGil)];
+                packed[^1] = [.. packed[^1], .. primaryGil];
+            }
+        }
+        var trips = packed.Select(whole.Carrying).ToImmutableArray();
         return (new CourierPlan(Guid.NewGuid(), 0, trips, [], order.ReturnDestinationHome, order.RequestId), null);
     }
 
