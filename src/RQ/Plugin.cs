@@ -278,11 +278,11 @@ public sealed class Plugin : IDalamudPlugin
         ListingPlan? RunningListingPlan(Guid planId) => state.Read(s =>
         {
             var owner = CurrentOwner();
-            if (ListingPlanCatalog.FindPlan(s, owner, planId) is { } own) return own;
-            return s.ListingPlans.FirstOrDefault(plan => plan.Id == planId) is { } shared &&
-                ListingPlanCatalog.ParticipatingCharacters(shared).Any(character => ListingPlanCatalog.SameCharacter(character, owner))
-                    ? ListingPlanCatalog.ForCharacter(shared, owner)
-                    : null;
+            // FindPlan also matches participating characters, so only the owner of a single-character plan gets it unsliced.
+            if (ListingPlanCatalog.FindPlan(s, owner, planId) is not { } plan) return null;
+            return !ListingPlanCatalog.IsMultiCharacter(plan) && ListingPlanCatalog.SameCharacter(owner, plan.Owner)
+                ? plan
+                : ListingPlanCatalog.ForCharacter(plan, owner);
         });
         activeMarketRuns = marketRuns;
         automaticRetrievals = new(journal, transfers, CurrentOwner, autoRetainerSuppression, message => log.Warning(message));
