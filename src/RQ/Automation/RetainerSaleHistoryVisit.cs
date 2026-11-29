@@ -25,11 +25,12 @@ internal sealed class RetainerSaleHistoryVisit : IDisposable
     private const string SelectString = "SelectString";
     private const uint ViewSaleHistoryRow = 2382;
     private const uint EntrustItemsRow = 2378;
-    // The visit step (open retainer + this + open sale list) shares a 15 s deadline.
-    private static readonly TimeSpan SkipAfterOpening = TimeSpan.FromSeconds(7);
-    private static readonly TimeSpan OpenLimit = TimeSpan.FromSeconds(3);
+    // The visit step (open retainer + this + open sale list) shares a 15 s deadline. Worst case here is
+    // 4 s opening + 2 s open + 2 s answer + 4 s close = 12 s, leaving 3 s for the sale list to open.
+    private static readonly TimeSpan SkipAfterOpening = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan OpenLimit = TimeSpan.FromSeconds(2);
     // The server answers in well under a second; the window shows the previous retainer's rows until then.
-    private static readonly TimeSpan AnswerLimit = TimeSpan.FromMilliseconds(2500);
+    private static readonly TimeSpan AnswerLimit = TimeSpan.FromMilliseconds(2000);
     private static readonly TimeSpan SetupSettle = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan CloseLimit = TimeSpan.FromSeconds(2);
 
