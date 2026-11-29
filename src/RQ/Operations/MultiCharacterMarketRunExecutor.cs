@@ -380,7 +380,19 @@ public sealed class MultiCharacterMarketRunExecutor
             if (suppression is { IsAvailable: true }) scope = suppression.Acquire();
 
             if (transfers.Count != 0)
+            {
                 await SupplyAsync(record, plan, transfers, snapshot).ConfigureAwait(false);
+                // List whoever the supply leg just landed on first (no relog), and leave start for last so
+                // finishing on start skips the final Returning switch too.
+                var landed = currentCharacter();
+                if (record.Characters.Count > 1 && landed.HasStableIdentity)
+                {
+                    record.Characters = [.. record.Characters.OrderBy(c =>
+                        ListingPlanCatalog.SameCharacter(c.Character, landed) ? 0 :
+                        ListingPlanCatalog.SameCharacter(c.Character, start) ? 2 : 1)];
+                    Persist(record);
+                }
+            }
 
             foreach (var outcome in record.Characters)
             {
@@ -455,7 +467,9 @@ public sealed class MultiCharacterMarketRunExecutor
         // A courier start resumes an unsettled journal instead of running a new plan: never mix the two.
         if (courier.IsActive || courier.IsUnresolved)
             throw Supply(record, "Refused", "Refused", "A courier run is active or unsettled; finish or clear it in Courier first.");
-        var settings = snapshot.State.Courier;
+        // MultiCharacterMarketRunExecutor owns returning to start after all listing passes finish;
+        // skipping ReturnOwner avoids relogging back to the source only to immediately relog back to the destination.
+        var settings = snapshot.State.Courier with { ReturnOwner = false };
         var carrier = courier.Link.Peers.FirstOrDefault(peer => CourierPlanner.Exact(peer.Character, settings.Carrier))?.Bags;
         var courierPlan = MultiCharacterSupplyCourier.Build(plan, transfers, courier.Locations(snapshot), carrier,
             settings, metadata, courier.WorldRegion, snapshot.Owner);
