@@ -11,7 +11,8 @@ public sealed class ComplicatedMarketBoardItemClient(Func<uint, string> invoke)
     public ComplicatedMarketBoardItemClient(IDalamudPluginInterface pluginInterface)
         : this(id => pluginInterface.GetIpcSubscriber<uint, string>(Channel).InvokeFunc(id)) { }
 
-    public string Open(uint itemId)
+    /// <summary>Null when CMB opened the item; otherwise why it could not.</summary>
+    public string? Open(uint itemId)
     {
         try
         {
@@ -19,9 +20,7 @@ public sealed class ComplicatedMarketBoardItemClient(Func<uint, string> invoke)
             var root = response.RootElement;
             if (root.GetProperty("schema").GetString() != ResponseSchema || root.GetProperty("itemId").GetUInt32() != itemId)
                 return "CMB returned an incompatible item-open response.";
-            return root.GetProperty("opened").GetBoolean()
-                ? "Opened item search in CMB. No undercut assessment was requested."
-                : "CMB could not open this item.";
+            return root.GetProperty("opened").GetBoolean() ? null : "CMB could not open this item.";
         }
         catch (Exception ex) when (ex.GetType().Name.Contains("IpcNotReady", StringComparison.Ordinal))
         { return "CMB item search unavailable: the versioned item-open provider is not installed."; }

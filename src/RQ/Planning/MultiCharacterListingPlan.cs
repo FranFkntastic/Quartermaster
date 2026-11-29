@@ -178,6 +178,59 @@ public sealed record MultiCharacterMarketRunPlan(
 }
 
 /// <summary>
+/// One character's run before and after the supply leg lands (<see cref="MultiCharacterMarketRunPlanner.PostSupply"/>).
+/// What <see cref="After"/> lists beyond <see cref="Before"/> is courier-fed; the rest comes from the character's own stock.
+/// </summary>
+public sealed record CharacterPostSupplyRun(OwnerScope Character, ListingPlan Plan, MarketRunEvaluation Before, MarketRunEvaluation After)
+{
+    /// <summary>Listings the retainer posts from courier-delivered units; zero for a retainer this character does not plan.</summary>
+    public int CourierListings(ulong retainerId)
+    {
+        if (After.Retainers.FirstOrDefault(r => r.RetainerId == retainerId) is not { RefillListings.IsKnown: true } after) return 0;
+        var before = Before.Retainers.FirstOrDefault(r => r.RetainerId == retainerId)?.Assignments
+            .ToDictionary(a => a.Assignment.Id, a => a.RefillListings is { IsKnown: true } refill ? refill.Value : 0) ?? [];
+        var courier = after.Assignments.Sum(a => a.RefillListings is { IsKnown: true } refill
+            ? Math.Max(0, refill.Value - before.GetValueOrDefault(a.Assignment.Id)) : 0);
+        return Math.Min(courier, after.RefillListings.Value);
+    }
+
+    /// <summary>Listings the retainer posts from this character's own stock.</summary>
+    public int LocalListings(ulong retainerId) =>
+        After.Retainers.FirstOrDefault(r => r.RetainerId == retainerId) is { RefillListings: { IsKnown: true } refill }
+            ? Math.Max(0, refill.Value - CourierListings(retainerId))
+            : 0;
+
+    /// <summary>Units of the item this character lists from courier-delivered stock.</summary>
+    public int CourierUnits(uint itemId, ItemQualityPolicy quality) =>
+        After.Find(itemId, quality) is { RefillUnits: { IsKnown: true } after }
+            ? Math.Max(0, after.Value - (Before.Find(itemId, quality)?.RefillUnits is { IsKnown: true } before ? before.Value : 0))
+            : 0;
+
+    /// <summary>Units of the item this character lists from its own stock.</summary>
+    public int LocalUnits(uint itemId, ItemQualityPolicy quality) =>
+        After.Find(itemId, quality) is { RefillUnits: { IsKnown: true } after } ? Math.Max(0, after.Value - CourierUnits(itemId, quality)) : 0;
+
+    public int ToListListings => After.Retainers.Sum(r => r.RefillListings is { IsKnown: true } refill ? refill.Value : 0);
+    public int CourierToListListings => After.Retainers.Sum(r => CourierListings(r.RetainerId));
+}
+
+/// <summary>Every participating character's post-supply run, and the transfers that feed them.</summary>
+public sealed record MultiCharacterPostSupply(IReadOnlyList<CharacterPostSupplyRun> Runs, IReadOnlyList<MultiCharacterSupplyTransfer> Transfers)
+{
+    public CharacterPostSupplyRun? RunFor(OwnerScope character) =>
+        Runs.FirstOrDefault(run => ListingPlanCatalog.SameCharacter(run.Character, character));
+
+    public CharacterPostSupplyRun? RunForRetainer(ulong retainerId) =>
+        Runs.FirstOrDefault(run => run.After.Retainers.Any(r => r.RetainerId == retainerId));
+
+    public IEnumerable<MultiCharacterSupplyTransfer> Outbound(OwnerScope source, uint itemId, ItemQualityPolicy quality) =>
+        Transfers.Where(t => t.ItemId == itemId && t.Quality == quality && ListingPlanCatalog.SameCharacter(t.Source, source));
+
+    public IEnumerable<MultiCharacterSupplyTransfer> Inbound(OwnerScope destination) =>
+        Transfers.Where(t => ListingPlanCatalog.SameCharacter(t.Destination, destination));
+}
+
+/// <summary>
 /// Plans a market run of one Listing Plan across every character it lists on: one ordinary
 /// <see cref="MarketRunPlanner.Evaluate"/> per character over that character's slice of the plan, plus the courier
 /// supply transfers that move surplus plan stock to short characters first.
@@ -337,6 +390,78 @@ public static class MultiCharacterMarketRunPlanner
         return spare.IsKnown
             ? Evidence.Known((spare.Value, 0))
             : Evidence.Unknown<(int, int)>(spare.UnknownReason ?? "This item's stock is unknown.");
+    }
+
+    /// <summary>
+    /// Every participating character's run as it will look once the supply leg has landed: each character's slice
+    /// re-evaluated over its projection with the planned transfers applied (inbound units added to its bags, outbound
+    /// units taken from its stock). Listing allocation, slot room, reserves and craft therefore follow
+    /// <see cref="MarketRunPlanner.Evaluate"/> exactly, and a unit promised to the courier is never also promised to
+    /// its source's reserve or stow. A plan without transfers projects to its own runs.
+    /// </summary>
+    public static MultiCharacterPostSupply PostSupply(MultiCharacterMarketRunPlan plan,
+        IReadOnlyDictionary<ulong, BrowserProjection> projectionsByCharacter)
+    {
+        var runs = plan.PerCharacterRuns.Select(run =>
+        {
+            var delta = new Dictionary<ListingItemKey, int>();
+            foreach (var transfer in plan.SupplyTransfers)
+            {
+                var key = new ListingItemKey(transfer.ItemId, transfer.Quality);
+                if (ListingPlanCatalog.SameCharacter(transfer.Destination, run.Character))
+                    delta[key] = delta.GetValueOrDefault(key) + transfer.Quantity;
+                if (ListingPlanCatalog.SameCharacter(transfer.Source, run.Character))
+                    delta[key] = delta.GetValueOrDefault(key) - transfer.Quantity;
+            }
+            var after = delta.Values.All(value => value == 0) ||
+                        projectionsByCharacter.GetValueOrDefault(run.Character.LocalContentId ?? 0) is not { } projection
+                ? run.Run
+                : MarketRunPlanner.Evaluate(run.Plan, WithStock(projection, delta, plan.SupplyTransfers));
+            return new CharacterPostSupplyRun(run.Character, run.Plan, run.Run, after);
+        }).ToArray();
+        return new(runs, plan.SupplyTransfers);
+    }
+
+    /// <summary>The projection with <paramref name="delta"/> units per item added to its bags (positive) or taken from its stock (negative).</summary>
+    private static BrowserProjection WithStock(BrowserProjection projection, IReadOnlyDictionary<ListingItemKey, int> delta,
+        IReadOnlyList<MultiCharacterSupplyTransfer> transfers)
+    {
+        var items = projection.Items.ToDictionary(item => item.ItemId);
+        foreach (var (key, units) in delta.Where(entry => entry.Value != 0))
+        {
+            var quality = key.Quality == ItemQualityPolicy.HqOnly ? FfxivItemQuality.HQ : FfxivItemQuality.NQ;
+            var name = items.GetValueOrDefault(key.ItemId)?.ItemName ??
+                       transfers.FirstOrDefault(t => t.ItemId == key.ItemId)?.ItemName ?? $"Item {key.ItemId}";
+            var stacks = items.GetValueOrDefault(key.ItemId)?.Stacks.ToList() ?? [];
+            if (units > 0)
+                stacks.Add(new StockStack(BrowserScope.PlayerKey, BrowserScopeKind.Player, null, projection.Owner.CharacterName,
+                    "Courier", null, key.ItemId, name, units, quality, null));
+            else
+            {
+                // Bags first, then retainers: only the total the planner counts matters here.
+                var take = -units;
+                for (var index = 0; index < stacks.Count && take > 0; index++)
+                {
+                    var stack = stacks[index];
+                    if (stack.Quality != quality || stack.ScopeKind is not (BrowserScopeKind.Player or BrowserScopeKind.Retainer)) continue;
+                    var taken = Math.Min(take, stack.Quantity);
+                    stacks[index] = stack with { Quantity = stack.Quantity - taken };
+                    take -= taken;
+                }
+                stacks.RemoveAll(stack => stack.Quantity <= 0);
+            }
+            items[key.ItemId] = new StockGroup(key.ItemId, name, stacks, items.GetValueOrDefault(key.ItemId)?.Definition);
+        }
+        return new BrowserProjection
+        {
+            RetainerStock = projection.RetainerStock,
+            Scopes = projection.Scopes,
+            Items = items.Values.ToArray(),
+            Listings = projection.Listings,
+            Owner = projection.Owner,
+            RetainerInventoryCompleteByScope = projection.RetainerInventoryCompleteByScope,
+            RetainerListingsCompleteByScope = projection.RetainerListingsCompleteByScope,
+        };
     }
 
     private static string ItemName(ListingPlan plan, ListingItemKey key, IReadOnlyList<CharacterMarketRun> runs) =>

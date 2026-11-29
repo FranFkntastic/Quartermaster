@@ -68,7 +68,14 @@ internal sealed class ListingWorkspace
     private ListingPlanDraft? previousDraft;
     private bool refreshStartedHere;
     private float? runPaneWidth;
-    private Dictionary<ulong, int> toList = [];
+    // Listings this run posts per retainer: from its character's own stock, and courier-fed.
+    private Dictionary<ulong, (int Local, int Courier)> toList = [];
+    // Character strip filter (null shows every character), collapsed character sections and opened unused retainers.
+    private ulong? characterFilter;
+    private readonly HashSet<ulong> collapsedCharacters = [];
+    private readonly HashSet<ulong> unusedShown = [];
+    // True while rows sit under a character header or filter: the row then needs no "Character · " prefix.
+    private bool plainRetainerNames;
     // Slot selection belongs to one expanded retainer at a time and is keyed by stable slot identity.
     private readonly TableSelectionModel<ListingSlotKey> slotSelection = new();
     private ulong? slotRetainerId;
@@ -106,7 +113,7 @@ internal sealed class ListingWorkspace
         [
             new("Retainer", 1, r => r.Label, r => r.Label,
                 Flags: ImGuiTableColumnFlags.WidthStretch,
-                Draw: r => ImGui.TextUnformatted($"{(workbench.IsListingExpanded(r.RetainerId) ? "v" : ">")} {r.Label}{(dirtyRetainers.Contains(r.RetainerId) ? " *" : string.Empty)}"), Id: "retainer"),
+                Draw: r => ImGui.TextUnformatted($"{(workbench.IsListingExpanded(r.RetainerId) ? "v" : ">")} {(plainRetainerNames ? r.RetainerName : r.Label)}{(dirtyRetainers.Contains(r.RetainerId) ? " *" : string.Empty)}"), Id: "retainer"),
             new("Slots", SlotsColumnWidth, r => (r.PlannedSlots + r.UnplannedSlots).ToString(),
                 r => r.PlannedSlots + r.UnplannedSlots, Draw: DrawSlots, Id: "slots", SelectionTargetFraction: 1),
             // No row target here: the open-in-game icon sits in this cell.
@@ -221,6 +228,10 @@ internal sealed class ListingWorkspace
         var target = rows.FirstOrDefault(r => r.PlanRows.Any(a => a.Assignment.ItemId == key.ItemId && a.Assignment.Quality == key.Quality))
             ?? rows.FirstOrDefault(r => runtime.Browser.GetListings(BrowserScope.RetainerKey(r.RetainerId)).Any(l => l.ItemId == key.ItemId && ListingRetainerProjection.Quality(l) == key.Quality));
         if (target is null) return;
+        // A focused retainer is never left behind a character filter or a collapsed section.
+        var character = CharacterKey(RowCharacter(runtime, target));
+        if (characterFilter is { } filter && filter != character) characterFilter = null;
+        collapsedCharacters.Remove(character);
         Select(target.RetainerId);
         workbench.ExpandListing(target.RetainerId);
         workbench.ListingFilterState.SetExpression(string.Empty);
@@ -246,7 +257,13 @@ internal sealed class ListingWorkspace
         // Expansion moving to another retainer, or collapsing this one, ends the slot selection.
         if (slotRetainerId is { } slotRetainer && (!workbench.IsListingExpanded(slotRetainer) || workbench.SelectedListingRetainerId != slotRetainer))
             ResetSlots(null);
-        if (itemOpenStatus is not null) ImGui.TextWrapped(itemOpenStatus);
+        // Only a failed item open speaks; a successful one is visible in CMB itself.
+        if (itemOpenStatus is not null)
+        {
+            ImGui.PushTextWrapPos();
+            ImGui.TextColored(Color(ListingStateTone.Amber), itemOpenStatus);
+            ImGui.PopTextWrapPos();
+        }
         // Name-only search applies equally to drafts and observed items.
         var search = workbench.ListingFilterState.Expression;
         const string replanAllLabel = "Replan all as listed";
@@ -264,8 +281,7 @@ internal sealed class ListingWorkspace
         timings.Section("listing projection");
         var all = Resolve(runtime);
         // Listings this run will post per retainer, drawn in the run pane's blue on the slot bar and State.
-        toList = all.ToDictionary(r => r.RetainerId, r =>
-            runPane.Retainer(runtime, session, r.RetainerId)?.RefillListings is { IsKnown: true, Value: > 0 } refill ? refill.Value : 0);
+        toList = all.ToDictionary(r => r.RetainerId, r => runPane.RetainerToList(runtime, session, r.RetainerId));
         timings.Section("listing table");
         DrawRefresh(all.Count == 0);
         DrawNavigationStatus();
@@ -277,7 +293,7 @@ internal sealed class ListingWorkspace
         }
         retainerTable.DrawColumnMenuButton("RQMarketRetainerColumns");
         Market?.DrawToolbar(runtime, all);
-        var visible = all.Where(r => string.IsNullOrWhiteSpace(search) ||
+        var visible = all.Where(r => characterFilter is null || CharacterKey(RowCharacter(runtime, r)) == characterFilter).Where(r => string.IsNullOrWhiteSpace(search) ||
             r.PlanRows.Any(a => a.Assignment.ItemName.Contains(search, StringComparison.OrdinalIgnoreCase)) ||
             Context(runtime, r).Browser.GetListings(BrowserScope.RetainerKey(r.RetainerId)).Any(l => l.ItemName.Contains(search, StringComparison.OrdinalIgnoreCase))).ToArray();
         // Filtering hides rows, not intent: neither focus nor expansions follow display indexes.
@@ -292,23 +308,40 @@ internal sealed class ListingWorkspace
         {
             if (all.Count == 0) ImGui.TextDisabled("No retainers observed yet.");
             else if (visible.Length == 0) ImGui.TextDisabled($"No retainers match \"{search}\".");
+            var spanRight = ImGui.GetCursorScreenPos().X + ImGui.GetContentRegionAvail().X;
+            var clipMin = ImGui.GetWindowDrawList().GetClipRectMin();
+            var clipMax = ImGui.GetWindowDrawList().GetClipRectMax();
             if (visible.Length > 0 && retainerTable.Begin("RQMarketRetainerTable",
                 DalamudTableLayout.FitContent(DalamudTableLayout.DefaultFlags)))
             {
                 try
                 {
-                    var ordered = DistinctRetainers(retainerTable.Apply(visible, ImGui.TableGetSortSpecs()));
+                    var sections = Sections(runtime, session.Draft!, DistinctRetainers(retainerTable.Apply(visible, ImGui.TableGetSortSpecs())));
+                    // Character headers only once two or more characters are on screen; a single character stays a plain list.
+                    var grouped = sections.Count > 1;
+                    plainRetainerNames = grouped || characterFilter is not null;
                     openFirstRegistered = false;
                     runSelectedRegistered = false;
                     tableRuntime = runtime;
-                    for (var index = 0; index < ordered.Count; index++)
+                    foreach (var section in sections)
                     {
-                        var row = ordered[index];
-                        retainerTable.DrawSaneRow(ordered, index, $"retainer:{row.RetainerId}");
-                        if (!workbench.IsListingExpanded(row.RetainerId)) continue;
-                        if (row.RetainerId == workbench.SelectedListingRetainerId && workbench.ScrollToListingRetainer)
-                        { ImGui.SetScrollHereY(.1f); workbench.ScrollToListingRetainer = false; }
-                        retainerTable.DrawDetailRow($"retainer:{row.RetainerId}", () => DrawDetail(runtime, row));
+                        var key = CharacterKey(section.Character);
+                        if (grouped)
+                        {
+                            DrawCharacterHeader(runtime, section, spanRight, clipMin, clipMax);
+                            if (collapsedCharacters.Contains(key)) continue;
+                        }
+                        var rows = unusedShown.Contains(key) ? section.Used.Concat(section.Unused).ToArray() : section.Used;
+                        for (var index = 0; index < rows.Count; index++)
+                        {
+                            var row = rows[index];
+                            retainerTable.DrawSaneRow(rows, index, $"retainer:{row.RetainerId}");
+                            if (!workbench.IsListingExpanded(row.RetainerId)) continue;
+                            if (row.RetainerId == workbench.SelectedListingRetainerId && workbench.ScrollToListingRetainer)
+                            { ImGui.SetScrollHereY(.1f); workbench.ScrollToListingRetainer = false; }
+                            retainerTable.DrawDetailRow($"retainer:{row.RetainerId}", () => DrawDetail(runtime, row));
+                        }
+                        if (section.Unused.Count > 0) DrawUnusedToggle(section);
                     }
                 }
                 finally { retainerTable.End(); }
@@ -333,27 +366,162 @@ internal sealed class ListingWorkspace
         ImGui.EndChild();
     }
 
-    /// <summary>The active Listing Plan's selector (or its inline rename) and the plan menu.</summary>
+    /// <summary>
+    /// The active Listing Plan's selector (or its inline rename), the plan menu, and, on an account with other
+    /// characters, the character strip: a filter pill per participating character and + Character.
+    /// </summary>
     private void DrawPlanHeader(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft)
     {
         const string menuLabel = "…##RQListingPlanMenu";
         var spacing = ImGui.GetStyle().ItemSpacing.X;
-        var supply = draft.SupplySources.Count == 0 ? null : $"Supply: {string.Join(", ", draft.SupplySources.Select(c => c.CharacterName))}";
-        var supplyWidth = supply is null ? 0 : ImGui.CalcTextSize(supply).X + spacing;
-        var width = Math.Max(120f, ImGui.GetContentRegionAvail().X - DalamudUiLayout.ButtonWidth(menuLabel) - spacing - supplyWidth);
+        var strip = ListableCharacters(runtime).Count > 0 || SupplyCharacters(runtime).Count > 0;
+        var avail = ImGui.GetContentRegionAvail().X - DalamudUiLayout.ButtonWidth(menuLabel) - spacing;
+        var width = strip ? Math.Clamp(avail * .3f, 120f, 240f) : Math.Max(120f, avail);
         if (renamingPlanId == draft.PlanId)
             DrawPlanRename(runtime, width);
         else
             DrawPlanSelector(runtime, draft, width);
-        if (supply is not null)
-        {
-            ImGui.SameLine();
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextDisabled(supply);
-            if (ImGui.IsItemClicked()) ImGui.OpenPopup("RQListingPlanMenu");
-        }
         ImGui.SameLine();
         DrawPlanMenu(runtime, draft, menuLabel);
+        if (strip) DrawCharacterStrip(runtime, draft);
+        else characterFilter = null;
+    }
+
+    /// <summary>The characters whose retainers the table shows: the logged-in one first, then the others the plan lists on or opened.</summary>
+    private IReadOnlyList<OwnerScope> Participants(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft) =>
+        ShownCharacters(runtime, draft).Prepend(runtime.Owner).ToArray();
+
+    private static ulong CharacterKey(OwnerScope character) => character.LocalContentId ?? 0;
+
+    /// <summary>The character a retainer row lists on: its labelled character, else the logged-in one.</summary>
+    private static OwnerScope RowCharacter(QuartermasterRuntimeSnapshot runtime, ListingRetainerRow row) => row.Character ?? runtime.Owner;
+
+    /// <summary>
+    /// Filter pills (All, then each participating character with its to list, teal when the courier feeds it) once two
+    /// or more characters take part, then + Character with the List on / Supply only toggles.
+    /// </summary>
+    private void DrawCharacterStrip(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft)
+    {
+        ImGui.SameLine(0, 8);
+        var divider = ImGui.GetCursorScreenPos();
+        var height = ImGui.GetFrameHeight();
+        ImGui.GetWindowDrawList().AddLine(new Vector2(divider.X, divider.Y + 3), new Vector2(divider.X, divider.Y + height - 3),
+            ImGui.GetColorU32(ImGuiCol.Separator));
+        ImGui.Dummy(new Vector2(1, height));
+        var participants = Participants(runtime, draft);
+        if (characterFilter is { } filter && !participants.Any(c => CharacterKey(c) == filter)) characterFilter = null;
+        if (participants.Count > 1)
+        {
+            var totals = participants.Select(c => (Character: c, ToList: runPane.CharacterToList(runtime, session, c))).ToArray();
+            ImGui.SameLine(0, 8);
+            var all = totals.Sum(t => t.ToList.Local + t.ToList.Courier);
+            if (Pill("RQCharacterPillAll", "All", all > 0 ? all.ToString("N0") : string.Empty, false, characterFilter is null))
+                characterFilter = null;
+            foreach (var (character, (local, courier)) in totals)
+            {
+                DalamudUiLayout.SameLineIfFits(character.CharacterName + " 000");
+                var total = local + courier;
+                if (Pill($"RQCharacterPill{CharacterKey(character)}", character.CharacterName, total > 0 ? total.ToString("N0") : string.Empty,
+                        courier > 0, characterFilter == CharacterKey(character)))
+                    characterFilter = characterFilter == CharacterKey(character) ? null : CharacterKey(character);
+                if (ImGui.IsItemHovered() && courier > 0)
+                    ImGui.SetTooltip($"{local:N0} from own stock · {courier:N0} via courier");
+            }
+            registry.RegisterLastAction("quartermaster.listings.characters.filter", "Show one character's retainers, or All",
+                AgentBridgeUiControlKind.Select, true, characterFilter is not null,
+                string.Join(" | ", totals.Select(t => characterFilter == CharacterKey(t.Character) ? $"[{t.Character.CharacterName}]" : t.Character.CharacterName)
+                    .Prepend(characterFilter is null ? "[All]" : "All")),
+                new AgentBridgeActionArgumentSchema([new("character", AgentBridgeActionArgumentKind.String, Required: true)]),
+                arguments =>
+                {
+                    var name = arguments is { ValueKind: System.Text.Json.JsonValueKind.Object } value &&
+                               value.TryGetProperty("character", out var nameValue) ? nameValue.GetString()?.Trim() : null;
+                    if (string.Equals(name, "All", StringComparison.OrdinalIgnoreCase)) { characterFilter = null; return AgentBridgeUiActionResult.Ok("All characters shown."); }
+                    var current = runtimeSnapshots();
+                    if (session.Draft is not { } open || Participants(current, open).FirstOrDefault(c =>
+                            string.Equals(c.CharacterName, name, StringComparison.OrdinalIgnoreCase)) is not { } character)
+                        return AgentBridgeUiActionResult.Fail($"No participating character named \"{name}\".");
+                    characterFilter = CharacterKey(character);
+                    return AgentBridgeUiActionResult.Ok($"Showing {character.CharacterName}'s retainers.");
+                });
+        }
+        DrawAddCharacter(runtime, draft);
+    }
+
+    /// <summary>A filter pill: the name, then its to list badge (teal with the courier mark when couriered). True when clicked.</summary>
+    private static bool Pill(string id, string name, string badge, bool courier, bool active)
+    {
+        var style = ImGui.GetStyle();
+        var nameSize = ImGui.CalcTextSize(name);
+        var badgeWidth = badge.Length == 0 ? 0 : 6 + ImGui.CalcTextSize(badge).X;
+        var glyphWidth = 0f;
+        if (courier)
+        {
+            ImGui.PushFont(UiBuilder.IconFont);
+            glyphWidth = 3 + ImGui.CalcTextSize(FontAwesomeIcon.ExchangeAlt.ToIconString()).X;
+            ImGui.PopFont();
+        }
+        var size = new Vector2(nameSize.X + badgeWidth + glyphWidth + (style.FramePadding.X * 2), ImGui.GetFrameHeight());
+        var origin = ImGui.GetCursorScreenPos();
+        var hovered = ImGui.IsMouseHoveringRect(origin, origin + size) && ImGui.IsWindowHovered();
+        var draw = ImGui.GetWindowDrawList();
+        draw.AddRectFilled(origin, origin + size, ImGui.GetColorU32(active ? new Vector4(.11f, .15f, .20f, 1) :
+            style.Colors[(int)(hovered ? ImGuiCol.FrameBgHovered : ImGuiCol.FrameBg)]), style.FrameRounding);
+        if (active) draw.AddRect(origin, origin + size, ImGui.GetColorU32(new Vector4(.21f, .35f, .45f, 1)), style.FrameRounding);
+        var y = origin.Y + style.FramePadding.Y;
+        draw.AddText(new Vector2(origin.X + style.FramePadding.X, y), ImGui.GetColorU32(active || hovered ? ImGuiCol.Text : ImGuiCol.TextDisabled), name);
+        if (badge.Length > 0)
+        {
+            var x = origin.X + style.FramePadding.X + nameSize.X + 6;
+            draw.AddText(new Vector2(x, y), ImGui.GetColorU32(courier ? QuartermasterPalette.Courier : QuartermasterPalette.Run), badge);
+            if (courier)
+            {
+                ImGui.SetCursorScreenPos(new Vector2(x + ImGui.CalcTextSize(badge).X + 3, y));
+                CourierGlyph.Draw();
+            }
+        }
+        // The hit target is drawn last so the pill is the last item: its tooltip and bridge registration bind to it.
+        ImGui.SetCursorScreenPos(origin);
+        return ImGui.InvisibleButton(id, size);
+    }
+
+    /// <summary>+ Character: which other characters the plan lists on, and which only supply stock by courier.</summary>
+    private void DrawAddCharacter(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft)
+    {
+        var listable = ListableCharacters(runtime);
+        var suppliers = SupplyCharacters(runtime);
+        if (listable.Count == 0 && suppliers.Count == 0) return;
+        const string label = "+ Character##RQListingAddCharacter";
+        DalamudUiLayout.SameLineIfFits(label);
+        if (ImGui.Button(label)) ImGui.OpenPopup("RQListingCharacterMenu");
+        RegisterCharacterActions(runtime, draft);
+        if (!DalamudOwnedPopup.BeginOpaquePopup("RQListingCharacterMenu")) return;
+        if (listable.Count > 0)
+        {
+            ImGui.TextDisabled("List on (retainers)");
+            ImGui.MenuItem($"{runtime.Owner.CharacterName}##list-on-owner", string.Empty, true, false);
+            var shown = ShownCharacters(runtime, draft);
+            foreach (var character in listable)
+            {
+                var planned = HasSlotsOn(draft, character);
+                var on = shown.Any(known => ListingPlanCatalog.SameCharacter(known, character));
+                if (ImGui.MenuItem($"{character.CharacterName}##list-on-{character.LocalContentId}", string.Empty, on, !planned))
+                    ToggleOpened(draft, character);
+                if (planned && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip("Has planned slots");
+            }
+        }
+        if (suppliers.Count > 0)
+        {
+            if (listable.Count > 0) ImGui.Separator();
+            ImGui.TextDisabled("Supply only (warehouse)");
+            foreach (var character in suppliers)
+            {
+                var on = draft.SupplySources.Any(known => ListingPlanCatalog.SameCharacter(known, character));
+                if (ImGui.MenuItem($"{character.CharacterName}##supply-{character.LocalContentId}", string.Empty, on))
+                    session.ToggleSupplySource(character);
+            }
+        }
+        ImGui.EndPopup();
     }
 
     private void DrawPlanSelector(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft, float width)
@@ -459,13 +627,11 @@ internal sealed class ListingWorkspace
             () => session.DuplicatePlan(runtimeSnapshots()), draft.IsNew ? "Save the plan first" : planName);
         registry.RegisterLastButton("quartermaster.listings.plan.delete", "Delete the active Listing Plan", true,
             () => session.DeletePlan(runtimeSnapshots()), planName);
-        RegisterCharacterActions(runtime, draft);
 
         if (!DalamudOwnedPopup.BeginOpaquePopup("RQListingPlanMenu")) return;
         if (ImGui.MenuItem("New plan")) session.CreatePlan(runtime);
         if (ImGui.MenuItem("Rename")) StartRename(draft);
         if (ImGui.MenuItem("Duplicate", string.Empty, false, !draft.IsNew)) session.DuplicatePlan(runtime);
-        DrawCharacterMenus(runtime, draft);
         ImGui.Separator();
         if (ImGui.BeginMenu("Delete"))
         {
@@ -475,44 +641,7 @@ internal sealed class ListingWorkspace
         ImGui.EndPopup();
     }
 
-    /// <summary>
-    /// "List on" opens another character's retainers in the table (a character with planned slots stays open) and
-    /// "Supply sources" picks the characters whose stock may be couriered to a short one. Both exist only when the
-    /// account has another character.
-    /// </summary>
-    private void DrawCharacterMenus(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft)
-    {
-        var listable = ListableCharacters(runtime);
-        var suppliers = SupplyCharacters(runtime);
-        if (listable.Count == 0 && suppliers.Count == 0) return;
-        ImGui.Separator();
-        if (listable.Count > 0 && ImGui.BeginMenu("List on"))
-        {
-            ImGui.MenuItem($"{runtime.Owner.CharacterName}##list-on-owner", string.Empty, true, false);
-            var shown = ShownCharacters(runtime, draft);
-            foreach (var character in listable)
-            {
-                var planned = HasSlotsOn(draft, character);
-                var on = shown.Any(known => ListingPlanCatalog.SameCharacter(known, character));
-                if (ImGui.MenuItem($"{character.CharacterName}##list-on-{character.LocalContentId}", string.Empty, on, !planned))
-                    ToggleOpened(draft, character);
-                if (planned && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip("Has planned slots");
-            }
-            ImGui.EndMenu();
-        }
-        if (suppliers.Count > 0 && ImGui.BeginMenu("Supply sources"))
-        {
-            foreach (var character in suppliers)
-            {
-                var on = draft.SupplySources.Any(known => ListingPlanCatalog.SameCharacter(known, character));
-                if (ImGui.MenuItem($"{character.CharacterName}##supply-{character.LocalContentId}", string.Empty, on))
-                    session.ToggleSupplySource(character);
-            }
-            ImGui.EndMenu();
-        }
-    }
-
-    /// <summary>Bridge equivalents of the plan menu's List on / Supply sources toggles, registered only when the menus exist.</summary>
+    /// <summary>Bridge equivalents of + Character's List on / Supply only toggles, registered only when the menu exists.</summary>
     private void RegisterCharacterActions(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft)
     {
         OwnerScope? Named(IReadOnlyList<OwnerScope> characters, System.Text.Json.JsonElement? arguments)
@@ -610,6 +739,132 @@ internal sealed class ListingWorkspace
         });
     }
 
+    /// <summary>One character's retainers in the table, in the table's sort order; <see cref="Unused"/> are tucked behind a toggle.</summary>
+    private sealed record RetainerSection(OwnerScope Character, IReadOnlyList<ListingRetainerRow> All,
+        IReadOnlyList<ListingRetainerRow> Used, IReadOnlyList<ListingRetainerRow> Unused);
+
+    /// <summary>
+    /// The sorted rows split per character, the logged-in character first, then the plan's other characters. Once
+    /// characters are told apart (two on screen, or a filter), a character with any planned or listed retainer tucks its
+    /// zero-slot ones; a character with none yet keeps them all open so slots can be assigned.
+    /// </summary>
+    private IReadOnlyList<RetainerSection> Sections(QuartermasterRuntimeSnapshot runtime, ListingPlanDraft draft, IReadOnlyList<ListingRetainerRow> sorted)
+    {
+        var order = Participants(runtime, draft).Select(CharacterKey).ToList();
+        var groups = sorted.GroupBy(row => CharacterKey(RowCharacter(runtime, row)))
+            .OrderBy(group => order.IndexOf(group.Key) is var index and >= 0 ? index : int.MaxValue)
+            .ToArray();
+        var tuck = groups.Length > 1 || characterFilter is not null;
+        return groups.Select(group =>
+        {
+            var rows = group.ToArray();
+            var used = rows.Where(r => r.PlannedSlots + r.UnplannedSlots > 0).ToArray();
+            return tuck && used.Length > 0
+                ? new RetainerSection(RowCharacter(runtime, rows[0]), rows, used, rows.Where(r => !used.Contains(r)).ToArray())
+                : new RetainerSection(RowCharacter(runtime, rows[0]), rows, rows, []);
+        }).ToArray();
+    }
+
+    /// <summary>
+    /// A character's section header across the table: collapse toggle, name and world, then its listed and to list
+    /// figures and a restock of that character alone.
+    /// </summary>
+    private void DrawCharacterHeader(QuartermasterRuntimeSnapshot runtime, RetainerSection section, float right, Vector2 clipMin, Vector2 clipMax)
+    {
+        var character = section.Character;
+        var key = CharacterKey(character);
+        var style = ImGui.GetStyle();
+        var frame = ImGui.GetFrameHeight();
+        ImGui.TableNextRow(ImGuiTableRowFlags.None, frame);
+        ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(new Vector4(.09f, .105f, .13f, 1)));
+        ImGui.TableSetColumnIndex(0);
+        ImGui.PushID($"character:{key}");
+        ImGui.PushClipRect(clipMin, clipMax, false);
+        var origin = ImGui.GetCursorScreenPos();
+        var y = origin.Y + ((frame - ImGui.GetTextLineHeight()) / 2);
+        var collapsed = collapsedCharacters.Contains(key);
+
+        var planned = section.All.Sum(r => r.PlannedSlots);
+        var listed = section.All.Sum(r => r.Slots.Count(s => s.Assignment is not null &&
+            s.Listed is ListingSlotListed.Match or ListingSlotListed.PriceDiffers or ListingSlotListed.UnknownPrice or ListingSlotListed.ShapeDiffers));
+        var listedText = $"{listed:N0}/{planned:N0} listed";
+        var (local, courier) = runPane.CharacterToList(runtime, session, character);
+        var toListText = local + courier > 0 ? $"{local + courier:N0} to list" : string.Empty;
+        var size = ImGui.GetTextLineHeight();
+        ImGui.PushFont(UiBuilder.IconFont);
+        var glyph = courier > 0 ? 3 + ImGui.CalcTextSize(FontAwesomeIcon.ExchangeAlt.ToIconString()).X : 0;
+        ImGui.PopFont();
+        var metaWidth = ImGui.CalcTextSize(listedText).X + (toListText.Length == 0 ? 0 : 10 + ImGui.CalcTextSize(toListText).X + glyph) + 10 + size;
+        var metaX = Math.Max(origin.X + 80, right - style.CellPadding.X - metaWidth);
+
+        if (ImGui.InvisibleButton("##collapse", new Vector2(Math.Max(1, metaX - origin.X - 6), frame)))
+            if (!collapsedCharacters.Remove(key)) collapsedCharacters.Add(key);
+        var hovered = ImGui.IsItemHovered();
+        registry.RegisterLastButton($"quartermaster.listings.character.toggle.{key}",
+            $"{(collapsed ? "Expand" : "Collapse")} {character.CharacterName}'s retainers", true,
+            () => { if (!collapsedCharacters.Remove(key)) collapsedCharacters.Add(key); }, collapsed ? "collapsed" : "expanded");
+
+        ImGui.SetCursorScreenPos(new Vector2(origin.X, y));
+        ImGui.PushFont(UiBuilder.IconFont);
+        ImGui.TextDisabled((collapsed ? FontAwesomeIcon.AngleRight : FontAwesomeIcon.AngleDown).ToIconString());
+        ImGui.PopFont();
+        ImGui.SameLine(0, 6);
+        if (hovered) ImGui.TextUnformatted(character.CharacterName); else ImGui.TextColored(new Vector4(.92f, .93f, .95f, 1), character.CharacterName);
+        if (!string.IsNullOrWhiteSpace(character.HomeWorldName))
+        {
+            ImGui.SameLine(0, 5);
+            ImGui.TextDisabled($"@ {character.HomeWorldName}");
+        }
+
+        ImGui.SetCursorScreenPos(new Vector2(metaX, y));
+        ImGui.TextDisabled(listedText);
+        if (toListText.Length > 0)
+        {
+            ImGui.SameLine(0, 10);
+            ImGui.BeginGroup();
+            ImGui.TextColored(courier > 0 ? QuartermasterPalette.Courier : QuartermasterPalette.Run, toListText);
+            if (courier > 0) { ImGui.SameLine(0, 3); CourierGlyph.Draw(); }
+            ImGui.EndGroup();
+            if (courier > 0 && ImGui.IsItemHovered()) ImGui.SetTooltip($"{local:N0} from own stock · {courier:N0} via courier");
+        }
+        ImGui.SetCursorScreenPos(new Vector2(right - style.CellPadding.X - size, origin.Y + ((frame - size) / 2)));
+        var reason = runPane.CharacterRunBlockReason(runtime, session, character);
+        var label = $"Restock {character.CharacterName} only";
+        void Run() => runPane.StartCharacter(runtimeSnapshots(), session, character);
+        ImGui.BeginDisabled(reason is not null);
+        var clicked = ImGuiComponents.IconButton($"RQRunCharacter{key}", FontAwesomeIcon.Play,
+            Vector4.Zero, null, null, new Vector2(size, size) / ImGuiHelpers.GlobalScale);
+        ImGui.EndDisabled();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(reason ?? label);
+        if (clicked && reason is null) Run();
+        registry.RegisterLastButton($"quartermaster.listings.character.run.{key}", label, reason is null, Run, reason ?? "Ready");
+        ImGui.PopClipRect();
+        ImGui.PopID();
+    }
+
+    /// <summary>"Show N unused retainers (names)": opens or tucks a character's zero-slot retainers.</summary>
+    private void DrawUnusedToggle(RetainerSection section)
+    {
+        var key = CharacterKey(section.Character);
+        var open = unusedShown.Contains(key);
+        ImGui.TableNextRow();
+        ImGui.TableSetColumnIndex(0);
+        var count = section.Unused.Count;
+        var text = $"{(open ? "Hide" : "Show")} {count:N0} unused retainer{(count == 1 ? string.Empty : "s")}" +
+                   (open ? string.Empty : $" ({string.Join(", ", section.Unused.Select(r => r.RetainerName))})");
+        ImGui.PushFont(UiBuilder.IconFont);
+        ImGui.TextDisabled((open ? FontAwesomeIcon.AngleDown : FontAwesomeIcon.AngleRight).ToIconString());
+        ImGui.PopFont();
+        ImGui.SameLine(0, 6);
+        ImGui.PushStyleColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]);
+        var clicked = ImGui.Selectable($"{text}##unused-{key}", false, ImGuiSelectableFlags.SpanAllColumns);
+        ImGui.PopStyleColor();
+        void Toggle() { if (!unusedShown.Remove(key)) unusedShown.Add(key); }
+        if (clicked) Toggle();
+        registry.RegisterLastButton($"quartermaster.listings.character.unused.{key}",
+            $"{(open ? "Hide" : "Show")} {section.Character.CharacterName}'s unused retainers", true, Toggle, $"{count} unused");
+    }
+
     private void DrawRefresh(bool empty)
     {
         if (!empty && !refreshStartedHere && !refresh.CanCancel) return;
@@ -623,11 +878,13 @@ internal sealed class ListingWorkspace
 
     private void DrawSlots(ListingRetainerRow row)
     {
-        var listing = toList.GetValueOrDefault(row.RetainerId);
+        // Unlisted planned slots this run fills: first from the character's own stock (blue), then from courier units (teal).
+        var (local, courier) = toList.GetValueOrDefault(row.RetainerId);
         foreach (var slot in row.Slots.Where(s => s.Number > 0))
         {
             var unlisted = slot.Assignment is not null && slot.Listed is ListingSlotListed.NotListed or ListingSlotListed.None;
-            var (color, label) = unlisted && listing-- > 0 ? (Color(ListingStateTone.Run), "to list") : slot.Listed switch
+            var (color, label) = unlisted && local-- > 0 ? (Color(ListingStateTone.Run), "to list") :
+                unlisted && courier-- > 0 ? (QuartermasterPalette.Courier, "to list via courier") : slot.Listed switch
             {
                 ListingSlotListed.Match => (Color(ListingStateTone.Green), "listed"),
                 ListingSlotListed.UnknownPrice or ListingSlotListed.PriceDiffers or ListingSlotListed.ShapeDiffers => (Color(ListingStateTone.Info), "differs"),
@@ -655,9 +912,20 @@ internal sealed class ListingWorkspace
     {
         var start = ImGui.GetCursorPosX();
         var right = start + ImGui.GetContentRegionAvail().X;
-        if (toList.GetValueOrDefault(row.RetainerId) is var listing and > 0)
+        var (local, courier) = toList.GetValueOrDefault(row.RetainerId);
+        if (courier > 0)
         {
-            ImGui.TextColored(Color(ListingStateTone.Run), $"{listing:N0} to list");
+            ImGui.BeginGroup();
+            ImGui.TextColored(QuartermasterPalette.Courier, $"{local + courier:N0} to list");
+            ImGui.SameLine(0, 3);
+            CourierGlyph.Draw();
+            ImGui.EndGroup();
+            if (ImGui.IsItemHovered() && tableRuntime is { } runtime)
+                ImGui.SetTooltip(runPane.RetainerCourierDetail(runtime, session, row.RetainerId) ?? row.State.Text);
+        }
+        else if (local > 0)
+        {
+            ImGui.TextColored(Color(ListingStateTone.Run), $"{local:N0} to list");
             if (ImGui.IsItemHovered()) ImGui.SetTooltip(row.State.Text);
         }
         else DrawState(row.State);

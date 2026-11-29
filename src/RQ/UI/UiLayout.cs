@@ -1,4 +1,5 @@
 using System.Numerics;
+using Dalamud.Interface;
 using Dalamud.Bindings.ImGui;
 
 namespace RQ.UI;
@@ -10,6 +11,8 @@ internal static class QuartermasterPalette
     internal static readonly Vector4 Green = new(.45f, .78f, .58f, 1);
     internal static readonly Vector4 Info = new(.56f, .70f, .85f, 1);
     internal static readonly Vector4 Run = new(.29f, .62f, .85f, 1);
+    /// <summary>Units the courier carries between characters: listed from a delivery, or shipped out of a reserve.</summary>
+    internal static readonly Vector4 Courier = new(0.35f, 0.77f, 0.78f, 1f);
 
     internal static Vector4 Dim => ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled];
 
@@ -21,6 +24,17 @@ internal static class QuartermasterPalette
         ListingStateTone.Run => Run,
         _ => Dim,
     };
+}
+
+/// <summary>The courier mark (⇄) beside a courier-fed figure; an icon glyph, so it renders in any font.</summary>
+internal static class CourierGlyph
+{
+    internal static void Draw()
+    {
+        ImGui.PushFont(UiBuilder.IconFont);
+        ImGui.TextColored(QuartermasterPalette.Courier, FontAwesomeIcon.ExchangeAlt.ToIconString());
+        ImGui.PopFont();
+    }
 }
 
 internal static class UiLayout
