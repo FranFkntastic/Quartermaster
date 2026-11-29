@@ -512,7 +512,10 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
                     MultiCharacterMarketRunExecutor.LocalRetainerSlice(view, retainerId, runtime.Owner), runtime.Browser);
             if (!slice.IsComplete) return "Observations incomplete.";
             if (session.IsDirty && session.Issues(runtime).Count > 0) return "The Listing Plan has problems to fix before it can be saved.";
-            if (!MarketRunExecutor.HasWork(slice, false)) return "Nothing to do.";
+            var hasSupply = multi is not null && multi.SupplyTransfers.Any(t =>
+                ListingPlanCatalog.SameCharacter(t.Destination, runtime.Owner) &&
+                MultiCharacterMarketRunPlanner.ListingNeed(slice, new ListingItemKey(t.ItemId, t.Quality)) > 0);
+            if (!MarketRunExecutor.HasWork(slice, false) && !hasSupply) return "Nothing to do.";
         }
         else if (session.IsDirty && session.Issues(runtime).Count > 0) return "The Listing Plan has problems to fix before it can be saved.";
         if (startAfterSave is not null || !MultiCharacterRuns.CanStart) return "Automation busy.";
