@@ -538,7 +538,9 @@ public sealed class CourierFollower(string directory, Func<CourierSettings> sett
     }
     private async Task TravelHomeAsync(Homeward h, CourierSettings cfg, CourierMessage m, CourierPosition? start)
     {
-        bool May() => !h.Superseded && !disposed && Volatile.Read(ref stops) == h.Stops;
+        bool May() => !h.Superseded && !disposed && Volatile.Read(ref stops) == h.Stops &&
+            settings() is { } current && current.CarrierOptIn && current.IsPaired(m.Owner) &&
+            CourierPlanner.Exact(current.Carrier, m.Carrier);
         CourierGame.Step.Value = m.Step;
         CourierGame.CanContinue.Value = May;
         try
@@ -555,19 +557,28 @@ public sealed class CourierFollower(string directory, Func<CourierSettings> sett
             warning(h.Superseded ? $"{m.Run}/{m.Step} CarrierReturnSuperseded: a later run took the carrier ({(e as CourierFault)?.Code ?? e.GetType().Name})."
                 : $"{m.Run}/{m.Step} DetachedReturnHomeStopped: {(e as CourierFault)?.Code ?? e.GetType().Name}: {e.Message}; the carrier stays where it is.");
         }
+        finally
+        {
+            // Ensure any late timed-out port call observes cancellation on its next tick.
+            h.Superseded = true;
+        }
     }
     /// <summary>Ends a detached return's hold on its locks once it stops travelling, unless a later command took them back.</summary>
-    private void EndHomeward(Homeward? h)
+    private void EndHomeward(Homeward? h, bool force = false)
     {
         if (h == null) return;
+        h.Superseded = true;
         IDisposable? heldLease, heldSuppression;
         lock (homewardSync)
         {
             if (ReferenceEquals(homeward, h)) Volatile.Write(ref homeward, null);
             heldLease = h.Lease; heldSuppression = h.Suppress; h.Lease = h.Suppress = null;
         }
-        try { heldSuppression?.Dispose(); }
-        finally { heldLease?.Dispose(); }
+        if (heldLease == null && heldSuppression == null) return;
+        void Drop() { try { heldSuppression?.Dispose(); } finally { heldLease?.Dispose(); } }
+        deferredReleases.TryAdd(Drop, 0);
+        void Once() { if (deferredReleases.TryRemove(Drop, out _)) Drop(); }
+        if (disposed || force) Once(); else calls.WhenSettled(Once);
     }
     /// <summary>
     /// Before a command (holding the gate) that may observe, trade or travel: a detached return of the same run is waited out
