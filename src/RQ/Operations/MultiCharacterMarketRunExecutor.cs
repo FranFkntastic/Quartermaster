@@ -43,6 +43,9 @@ public sealed class MultiCharacterMarketRunRecord
     public string PlanName { get; set; } = string.Empty;
     public OwnerScope Start { get; set; } = new();
     public bool ReorganizeRetainers { get; set; }
+    /// <summary>Set when the run restocked one retainer of the plan on the fly; null for a whole-plan run.</summary>
+    public ulong? RetainerId { get; set; }
+    public string RetainerName { get; set; } = string.Empty;
     public DateTime? StartedAtUtc { get; set; }
     public DateTime? FinishedAtUtc { get; set; }
     /// <summary>Running, Completed, Failed, Stopped, Cancelled, Refused, or Interrupted (a reload during the run).</summary>
@@ -109,6 +112,8 @@ public sealed class MultiCharacterMarketRunExecutor
     // A courier run or switch may hold the automation lease briefly after it ends, until its late calls settle.
     private static readonly TimeSpan MarketStartTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(250);
+    // The courier schedules its automatic resume on its 250 ms tick after a halt settles: wait this long for it to show.
+    private static readonly TimeSpan AutoResumeGrace = TimeSpan.FromMilliseconds(1500);
 
     private readonly MarketRunExecutor markets;
     private readonly CourierSession courier;
@@ -175,8 +180,77 @@ public sealed class MultiCharacterMarketRunExecutor
                 return Task.CompletedTask;
             Interlocked.Exchange(ref running, 1);
             Interlocked.Exchange(ref stopping, 0);
-            return ActiveTask = Task.Run(() => RunCoreAsync(plan, reorganizeRetainers));
+            return ActiveTask = Task.Run(() => RunCoreAsync(plan, reorganizeRetainers, null));
         }
+    }
+
+    /// <summary>
+    /// Restocks and reprices one retainer of <paramref name="plan"/> on the fly, over
+    /// <see cref="ListingPlanCatalog.ForRetainer"/>: the plan is not changed, no other retainer is listed on, and nothing
+    /// is stowed or reorganized. A retainer of the logged-in character that needs no courier supply runs as one
+    /// <see cref="MarketRunExecutor.RunAsync"/> directly; any other carries that retainer's shortfall from the plan's
+    /// spare stock first, logs in on its character, runs there, and returns to the starting character.
+    /// </summary>
+    public Task RunRetainerAsync(ListingPlan plan, ulong retainerId, bool draftDirty = false)
+    {
+        lock (gate)
+        {
+            if (draftDirty || !CanStart || ListingPlanCatalog.RetainerOwner(plan, retainerId) is not { } character)
+                return Task.CompletedTask;
+            var snapshot = runtime();
+            var start = snapshot.Owner;
+            if (start.HasStableIdentity && ListingPlanCatalog.SameCharacter(character, start) &&
+                RetainerSupply(plan, retainerId, snapshot).Count == 0)
+            {
+                var slice = LocalRetainerSlice(plan, retainerId, start);
+                return markets.RunAsync(slice, MarketRunPlanner.Evaluate(slice, snapshot.Browser), false, false, []);
+            }
+            Interlocked.Exchange(ref running, 1);
+            Interlocked.Exchange(ref stopping, 0);
+            return ActiveTask = Task.Run(() => RunCoreAsync(plan, false, retainerId));
+        }
+    }
+
+    /// <summary>
+    /// The single-retainer slice as the logged-in <paramref name="character"/> runs it: on the plan owner of a
+    /// single-character plan, out of the plan itself; otherwise out of that character's slice, so the market run's plan
+    /// checks resolve the same owner.
+    /// </summary>
+    internal static ListingPlan LocalRetainerSlice(ListingPlan plan, ulong retainerId, OwnerScope character) =>
+        ListingPlanCatalog.ForRetainer(
+            !ListingPlanCatalog.IsMultiCharacter(plan) && ListingPlanCatalog.SameCharacter(character, plan.Owner)
+                ? plan
+                : ListingPlanCatalog.ForCharacter(plan, character),
+            retainerId);
+
+    /// <summary>
+    /// The courier supply one retainer's run needs: the whole plan's transfers to the retainer's character, capped per
+    /// item at what that retainer's listings still lack after its character's own stock. Empty for a plan that names no
+    /// supply and lists on one character, or when the retainer's character is unobserved.
+    /// </summary>
+    internal IReadOnlyList<MultiCharacterSupplyTransfer> RetainerSupply(ListingPlan plan, ulong retainerId, QuartermasterRuntimeSnapshot snapshot)
+    {
+        if (!RequiresOrchestration(plan) || ListingPlanCatalog.RetainerOwner(plan, retainerId) is not { } character)
+            return [];
+        var projections = Projections(snapshot, plan);
+        if (projections.GetValueOrDefault(character.LocalContentId ?? 0) is not { } projection)
+            return [];
+        var planned = MultiCharacterMarketRunPlanner.Evaluate(plan, projections);
+        var retainerRun = MarketRunPlanner.Evaluate(ListingPlanCatalog.ForRetainer(ListingPlanCatalog.ForCharacter(plan, character), retainerId), projection);
+        var transfers = new List<MultiCharacterSupplyTransfer>();
+        foreach (var group in planned.SupplyTransfers.Where(t => ListingPlanCatalog.SameCharacter(t.Destination, character))
+                     .GroupBy(t => (t.ItemId, t.Quality)))
+        {
+            var need = MultiCharacterMarketRunPlanner.ListingNeed(retainerRun, new ListingItemKey(group.Key.ItemId, group.Key.Quality));
+            foreach (var transfer in group)
+            {
+                if (need <= 0) break;
+                var quantity = Math.Min(need, transfer.Quantity);
+                need -= quantity;
+                transfers.Add(transfer with { Quantity = quantity, AboveReserveQuantity = Math.Min(quantity, transfer.AboveReserveQuantity) });
+            }
+        }
+        return transfers;
     }
 
     /// <summary>Stops whichever phase runs: the courier leg, a character switch, or the active character's market run.</summary>
@@ -212,13 +286,16 @@ public sealed class MultiCharacterMarketRunExecutor
         try { ActiveTask?.Wait(timeout); } catch (AggregateException) { }
     }
 
-    private async Task RunCoreAsync(ListingPlan plan, bool reorganizeRetainers)
+    private async Task RunCoreAsync(ListingPlan plan, bool reorganizeRetainers, ulong? retainerId)
     {
         var start = currentCharacter();
         var record = new MultiCharacterMarketRunRecord
         {
             PlanId = plan.Id, PlanRevision = plan.Revision, PlanName = plan.Name, Start = start with { },
-            ReorganizeRetainers = reorganizeRetainers, StartedAtUtc = DateTime.UtcNow,
+            ReorganizeRetainers = reorganizeRetainers, StartedAtUtc = DateTime.UtcNow, RetainerId = retainerId,
+            RetainerName = retainerId is { } id
+                ? plan.Assignments.Where(a => a.RetainerId == id).Select(a => a.RetainerName).FirstOrDefault(n => !string.IsNullOrWhiteSpace(n)) ?? $"Retainer {id}"
+                : string.Empty,
         };
         AutoRetainerSuppression.Scope? scope = null;
         try
@@ -227,28 +304,43 @@ public sealed class MultiCharacterMarketRunExecutor
             if (!start.HasStableIdentity)
                 throw new StopRunException("Refused", "The logged-in character is not identified yet.");
             var snapshot = runtime();
-            var planned = MultiCharacterMarketRunPlanner.Evaluate(plan, Projections(snapshot, plan));
-            // Current character first (no relog), then the plan's order.
-            var characters = planned.PerCharacterRuns.Select(run => run.Character).Concat(planned.UnobservedCharacters)
-                .OrderBy(character => ListingPlanCatalog.SameCharacter(character, start) ? 0 : 1).ToArray();
-            record.Characters = [.. characters.Select(character => new CharacterMarketRunOutcome { Character = character with { }, CharacterName = character.CharacterName })];
-            foreach (var unobserved in planned.UnobservedCharacters)
-                Add(record, $"{unobserved.CharacterName} has not been observed on this client: it supplies nothing and is evaluated once logged in.");
+            IReadOnlyList<MultiCharacterSupplyTransfer> transfers;
+            if (retainerId is { } retainer)
+            {
+                // One retainer: only its character runs, and only that retainer's shortfall is carried.
+                if (ListingPlanCatalog.RetainerOwner(plan, retainer) is not { } character)
+                    throw new StopRunException("Refused", $"{record.RetainerName} has no assignment in the Listing Plan.");
+                transfers = RetainerSupply(plan, retainer, snapshot);
+                record.Characters = [new CharacterMarketRunOutcome { Character = character with { }, CharacterName = character.CharacterName }];
+                if (!Projections(snapshot, plan).ContainsKey(character.LocalContentId ?? 0))
+                    Add(record, $"{character.CharacterName} has not been observed on this client: {record.RetainerName} is evaluated once logged in.");
+            }
+            else
+            {
+                var planned = MultiCharacterMarketRunPlanner.Evaluate(plan, Projections(snapshot, plan));
+                // Current character first (no relog), then the plan's order.
+                var characters = planned.PerCharacterRuns.Select(run => run.Character).Concat(planned.UnobservedCharacters)
+                    .OrderBy(character => ListingPlanCatalog.SameCharacter(character, start) ? 0 : 1).ToArray();
+                transfers = planned.SupplyTransfers;
+                record.Characters = [.. characters.Select(character => new CharacterMarketRunOutcome { Character = character with { }, CharacterName = character.CharacterName })];
+                foreach (var unobserved in planned.UnobservedCharacters)
+                    Add(record, $"{unobserved.CharacterName} has not been observed on this client: it supplies nothing and is evaluated once logged in.");
+                if (transfers.Count == 0 && planned.Needs.Any(need => need.UncoveredUnits is { IsKnown: true, Value: > 0 }))
+                    record.SupplyDetail = "No spare stock available on other characters.";
+            }
             Persist(record);
             // AutoRetainer stays out between phases too: a login must not hand it the character before its run starts.
             if (suppression is { IsAvailable: true }) scope = suppression.Acquire();
 
-            if (planned.SupplyTransfers.Count != 0)
-                await SupplyAsync(record, plan, planned, snapshot).ConfigureAwait(false);
-            else if (planned.Needs.Any(need => need.UncoveredUnits is { IsKnown: true, Value: > 0 }))
-                record.SupplyDetail = "No spare stock available on other characters.";
+            if (transfers.Count != 0)
+                await SupplyAsync(record, plan, transfers, snapshot).ConfigureAwait(false);
 
             foreach (var outcome in record.Characters)
             {
                 ThrowIfStopping();
                 if (!ListingPlanCatalog.SameCharacter(currentCharacter(), outcome.Character))
                     await SwitchAsync(outcome.Character).ConfigureAwait(false);
-                await ListAsync(record, plan, outcome, reorganizeRetainers).ConfigureAwait(false);
+                await ListAsync(record, plan, outcome, reorganizeRetainers, retainerId).ConfigureAwait(false);
                 // A run that ended unclean keeps its character: its unconfirmed moves are reviewed there.
                 if (outcome.State is not ("Completed" or "NothingToDo" or "Failed"))
                     throw new StopRunException(outcome.State == "Cancelled" ? "Cancelled" : "Stopped",
@@ -306,10 +398,10 @@ public sealed class MultiCharacterMarketRunExecutor
 
     // ---- Phase 1: supply ---------------------------------------------------------------------------
 
-    private async Task SupplyAsync(MultiCharacterMarketRunRecord record, ListingPlan plan, MultiCharacterMarketRunPlan planned,
+    private async Task SupplyAsync(MultiCharacterMarketRunRecord record, ListingPlan plan, IReadOnlyList<MultiCharacterSupplyTransfer> transfers,
         QuartermasterRuntimeSnapshot snapshot)
     {
-        record.SupplyUnits = planned.SupplyTransfers.Sum(t => t.Quantity);
+        record.SupplyUnits = transfers.Sum(t => t.Quantity);
         SetPhase(record, MultiCharacterRunPhase.Supply, null, "Planning the supply leg");
         if (courier.Conductor is null)
             throw Supply(record, "Refused", "Refused", "The courier is not loaded.");
@@ -318,7 +410,7 @@ public sealed class MultiCharacterMarketRunExecutor
             throw Supply(record, "Refused", "Refused", "A courier run is active or unsettled; finish or clear it in Courier first.");
         var settings = snapshot.State.Courier;
         var carrier = courier.Link.Peers.FirstOrDefault(peer => CourierPlanner.Exact(peer.Character, settings.Carrier))?.Bags;
-        var courierPlan = MultiCharacterSupplyCourier.Build(plan, planned.SupplyTransfers, courier.Locations(snapshot), carrier,
+        var courierPlan = MultiCharacterSupplyCourier.Build(plan, transfers, courier.Locations(snapshot), carrier,
             settings, metadata, courier.WorldRegion, snapshot.Owner);
         if (courierPlan.Trips.IsEmpty && courierPlan.Refusals.IsEmpty)
         {
@@ -351,6 +443,11 @@ public sealed class MultiCharacterMarketRunExecutor
         if (error is not null)
             throw Supply(record, stopped ? "Stopped" : "Failed", "Failed",
                 error is CourierFault fault ? $"{fault.Code}: {fault.Message}" : $"{error.GetType().Name}: {error.Message}");
+        if (!stopped && ended is { State: "Interrupted" })
+        {
+            ended = await AwaitAutoResumeAsync(runId, ended).ConfigureAwait(false);
+            stopped = Volatile.Read(ref stopping) != 0;
+        }
         if (ended is not { State: "Completed" })
         {
             var custody = ended?.Custody is { IsDefaultOrEmpty: false } rows
@@ -365,6 +462,46 @@ public sealed class MultiCharacterMarketRunExecutor
         Persist(record);
     }
 
+    /// <summary>
+    /// An interrupted supply leg the courier retries on its own (a transient refusal before a trade locks): waits while
+    /// the automatic resume is pending for this run or the resumed run is going, and returns how the run finally ended.
+    /// The courier schedules the resume on its next tick, so a short grace covers the gap before it shows. A Stop here
+    /// stops the courier, which drops the pending resume.
+    /// </summary>
+    private async Task<CourierSnapshot?> AwaitAutoResumeAsync(Guid runId, CourierSnapshot? ended)
+    {
+        bool Resuming(out CourierAutoResumeView? pending)
+        {
+            pending = courier.AutoResume is { Pending: true } view && view.Run == runId ? view : null;
+            return pending is not null || courier.IsActive;
+        }
+        var waited = false;
+        while (Volatile.Read(ref stopping) == 0)
+        {
+            var graceUntil = DateTime.UtcNow + AutoResumeGrace;
+            while (!Resuming(out _) && DateTime.UtcNow < graceUntil && Volatile.Read(ref stopping) == 0)
+                await Task.Delay(PollInterval).ConfigureAwait(false);
+            if (!Resuming(out _))
+                break;
+            while (Volatile.Read(ref stopping) == 0 && Resuming(out var pending))
+            {
+                waited = true;
+                Status = pending is { } view
+                    ? $"Supply interrupted · auto-resuming in {view.DueInSeconds}s ({view.Attempt}/{view.MaxAttempts})"
+                    : "Carrying supply (resumed)";
+                await Task.Delay(PollInterval).ConfigureAwait(false);
+            }
+            // If the resumed attempt also ended Interrupted, give the scheduler its tick before treating it as final.
+            if (courier.Run is not { State: "Interrupted" } current || current.Run != runId)
+                break;
+        }
+        if (Volatile.Read(ref stopping) != 0)
+            courier.Stop();
+        else if (waited)
+            information?.Invoke($"MultiCharacterRunSupplyResumeSettled: courier={runId:N} state={courier.Run?.State ?? "none"}");
+        return courier.Run is { } latest && latest.Run == runId ? latest : ended;
+    }
+
     private StopRunException Supply(MultiCharacterMarketRunRecord record, string state, string supplyState, string detail)
     {
         record.SupplyState = supplyState;
@@ -374,7 +511,8 @@ public sealed class MultiCharacterMarketRunExecutor
 
     // ---- Phase 2: per-character market runs --------------------------------------------------------
 
-    private async Task ListAsync(MultiCharacterMarketRunRecord record, ListingPlan plan, CharacterMarketRunOutcome outcome, bool reorganizeRetainers)
+    private async Task ListAsync(MultiCharacterMarketRunRecord record, ListingPlan plan, CharacterMarketRunOutcome outcome, bool reorganizeRetainers,
+        ulong? retainerId)
     {
         var character = outcome.Character;
         outcome.State = "Running";
@@ -396,9 +534,11 @@ public sealed class MultiCharacterMarketRunExecutor
                     throw new StopRunException("Stopped", "The Listing Plan was deleted.");
                 if (latest.Revision != plan.Revision)
                     throw new StopRunException("Stopped", "The Listing Plan changed; the run stopped before the next character.");
-                slice = !ListingPlanCatalog.IsMultiCharacter(latest) && ListingPlanCatalog.SameCharacter(snapshot.Owner, latest.Owner)
-                    ? latest
-                    : ListingPlanCatalog.ForCharacter(latest, snapshot.Owner);
+                slice = retainerId is { } retainer
+                    ? LocalRetainerSlice(latest, retainer, snapshot.Owner)
+                    : !ListingPlanCatalog.IsMultiCharacter(latest) && ListingPlanCatalog.SameCharacter(snapshot.Owner, latest.Owner)
+                        ? latest
+                        : ListingPlanCatalog.ForCharacter(latest, snapshot.Owner);
                 evaluation = MarketRunPlanner.Evaluate(slice, snapshot.Browser);
                 var bagsObserved = InventoryScanner.PlayerBags.All(bag =>
                     snapshot.PlayerStorage.ObservedSources.Contains(bag.ToString(), StringComparer.Ordinal));
@@ -438,7 +578,10 @@ public sealed class MultiCharacterMarketRunExecutor
             await Task.Delay(PollInterval).ConfigureAwait(false);
         }
 
-        var placements = PlacementCatalog.OwnerPlacements(snapshot.State, character).Select(PlacementCatalog.Copy).ToArray();
+        // A single-retainer restock only lists: nothing is stowed or relocated.
+        ItemPlacementRule[] placements = retainerId is null
+            ? PlacementCatalog.OwnerPlacements(snapshot.State, character).Select(PlacementCatalog.Copy).ToArray()
+            : [];
         var before = markets.Result;
         Status = $"Market run on {character.CharacterName}";
         var task = markets.RunAsync(slice!, evaluation, false, reorganizeRetainers, placements);

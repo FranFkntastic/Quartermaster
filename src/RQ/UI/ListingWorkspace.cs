@@ -46,6 +46,9 @@ internal sealed class ListingWorkspace
     private bool renameFocusRequested;
     private readonly Dalamud.Plugin.Services.IPluginLog log;
     private bool openFirstRegistered;
+    private bool runSelectedRegistered;
+    // The snapshot the retainer table draws against, for its per-row restock buttons.
+    private QuartermasterRuntimeSnapshot? tableRuntime;
     private string? duplicateRowsWarned;
     private readonly DalamudTableProjection<ListingRetainerRow> retainerTable;
     private readonly DalamudTableProjection<ListingSlotView> slotTable;
@@ -296,6 +299,8 @@ internal sealed class ListingWorkspace
                 {
                     var ordered = DistinctRetainers(retainerTable.Apply(visible, ImGui.TableGetSortSpecs()));
                     openFirstRegistered = false;
+                    runSelectedRegistered = false;
+                    tableRuntime = runtime;
                     for (var index = 0; index < ordered.Count; index++)
                     {
                         var row = ordered[index];
@@ -657,10 +662,19 @@ internal sealed class ListingWorkspace
         }
         else DrawState(row.State);
         if (ImGui.IsItemClicked()) workbench.ToggleListing(row.RetainerId);
-        if (!row.Available || row.Character is not null) return;
+        var openable = row.Available && row.Character is null;
+        var runnable = row.PlanRows.Count > 0 && tableRuntime is not null;
+        if (!openable && !runnable) return;
         var size = ImGui.GetTextLineHeight();
+        var width = (openable && runnable) ? (size * 2) + ImGui.GetStyle().ItemSpacing.X : size;
         ImGui.SameLine();
-        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), right - size));
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), right - width));
+        if (runnable)
+        {
+            DrawRetainerRun(row, tableRuntime!, size);
+            if (openable) ImGui.SameLine();
+        }
+        if (!openable) return;
         void Open() => _ = navigation.OpenRetainerListingsAsync(new(row.RetainerId, row.RetainerName));
         ImGui.BeginDisabled(navigation.IsRunning);
         var clicked = ImGuiComponents.IconButton($"RQOpenListings{row.RetainerId}", FontAwesomeIcon.ExternalLinkAlt,
@@ -673,6 +687,24 @@ internal sealed class ListingWorkspace
         openFirstRegistered = true;
         registry.RegisterLastButton("quartermaster.listings.open-first", "Open in game", !navigation.IsRunning,
             Open, navigation.IsRunning ? navigation.Status : "Ready");
+    }
+
+    /// <summary>Restocks this retainer alone from the active plan; disabled with the exact precondition while it cannot start.</summary>
+    private void DrawRetainerRun(ListingRetainerRow row, QuartermasterRuntimeSnapshot runtime, float size)
+    {
+        var reason = runPane.RetainerRunBlockReason(runtime, session, row.RetainerId);
+        var label = $"Restock {row.RetainerName} only";
+        void Run() => runPane.StartRetainer(runtimeSnapshots(), session, row.RetainerId);
+        ImGui.BeginDisabled(reason is not null);
+        var clicked = ImGuiComponents.IconButton($"RQRunRetainer{row.RetainerId}", FontAwesomeIcon.Play,
+            Vector4.Zero, null, null, new Vector2(size, size) / ImGuiHelpers.GlobalScale);
+        ImGui.EndDisabled();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(reason ?? label);
+        if (clicked && reason is null) Run();
+        // One semantic restock control per frame, bound to the selected retainer's own button.
+        if (row.RetainerId != workbench.SelectedListingRetainerId || runSelectedRegistered) return;
+        runSelectedRegistered = true;
+        registry.RegisterLastButton("quartermaster.listings.retainer.run-selected", label, reason is null, Run, reason ?? "Ready");
     }
 
     // A retainer listed twice would draw two detail panels and register the same review
