@@ -62,6 +62,23 @@ public sealed class CourierFollower(string directory, Func<CourierSettings> sett
     // an owner is paused on silence: an older one never advertises its owner-only steps, so its silence proves nothing.
     private (Guid Run, bool Advertises)? ownerAdvertises;
     internal CourierProgress? Progress => active is {} m ? new(m.Run,m.Step,m.Command.ToString()) : null;
+    /// <summary>
+    /// A detached return home (<see cref="CourierMessage.Detach"/>) still travelling, outside the gate. Its receipt already
+    /// answered, proving the run's ledger empty when it set off; it holds the automation lease and AutoRetainer suppression it
+    /// took from the command until it ends (or a later command takes them back). It never touches the ledger.
+    /// </summary>
+    private sealed class Homeward(Guid run, Guid step, int stops, IDisposable? lease, IDisposable? suppress)
+    {
+        internal Guid Run => run;
+        internal Guid Step => step;
+        /// <summary>The stop count it set off under: any Stop or Clear since ends it at its next tick.</summary>
+        internal int Stops => stops;
+        internal volatile bool Superseded;
+        internal IDisposable? Lease = lease, Suppress = suppress;
+        internal Task Travel = Task.CompletedTask;
+    }
+    private readonly object homewardSync = new();
+    private Homeward? homeward;
     public event Action<Guid>? StopRequested;
 
     // A load never re-takes the run's locks: no command is in flight after a reload, so a run that still held custody
@@ -98,10 +115,10 @@ public sealed class CourierFollower(string directory, Func<CourierSettings> sett
     {
         if (IdleSummary() is { } idle)
             return new(null, idle.Units, idle.Paused, idle.Unconfirmed != null, active?.Command,
-                Volatile.Read(ref lease) != null || Volatile.Read(ref tradeHold) != null || Volatile.Read(ref suppress) != null);
+                Volatile.Read(ref lease) != null || Volatile.Read(ref tradeHold) != null || Volatile.Read(ref suppress) != null || Volatile.Read(ref homeward) != null);
         var ledger = LoadLedger();
         return new(ledger.Run, ledger.Units, ledger.Paused, ledger.Unconfirmed != null, active?.Command,
-            Volatile.Read(ref lease) != null || Volatile.Read(ref tradeHold) != null || Volatile.Read(ref suppress) != null);
+            Volatile.Read(ref lease) != null || Volatile.Read(ref tradeHold) != null || Volatile.Read(ref suppress) != null || Volatile.Read(ref homeward) != null);
     }
 
     // peerOwner comes from the authenticated session, never from the message body.
@@ -163,6 +180,13 @@ public sealed class CourierFollower(string directory, Func<CourierSettings> sett
                 !(m.Command==CourierCommand.Begin && x.Command.Command is CourierCommand.Travel or CourierCommand.ReturnHome or CourierCommand.Claim or CourierCommand.Unclaim) &&
                 !(m.Command==CourierCommand.Finish && x.Command.Command==CourierCommand.ReturnHome))
                 && m.Command is not (CourierCommand.Stop or CourierCommand.Status or CourierCommand.NotDelivered)) return Refuse("CarrierIntentUnsettled");
+            // A detached return of this run still travelling takes this run's Finish as it goes: Finish moves nothing and
+            // its ledger proves the custody empty, so it reads no bags (the carrier may be between data centers) and leaves
+            // the travel its locks. Stop never waits. Anything else first waits out this run's return, or ends another
+            // run's, so no command ever observes, trades or travels while the return is still moving the carrier.
+            var away = HomewardOf(m.Run) && m.Command == CourierCommand.Finish;
+            if (!away && m.Command != CourierCommand.Stop && await SettleHomewardAsync(cfg, m, deadline) is { } returning)
+                return Refuse(returning.Code, returning.Detail);
             if (m.Command == CourierCommand.Status)
             {
                 var snap = await Observe(observation: true);
@@ -207,7 +231,7 @@ public sealed class CourierFollower(string directory, Func<CourierSettings> sett
                 return Refuse("CarrierStopped");
             if (ledger.Unconfirmed != null && m.Command is not (CourierCommand.Confirm or CourierCommand.Stop or CourierCommand.Settle or CourierCommand.VerifySettlement or CourierCommand.SettleSent)) return Refuse("UnsettledHandOff");
             // Stop moves nothing and only releases: it never takes the locks it is about to drop.
-            if (lease == null && m.Command != CourierCommand.Stop)
+            if (lease == null && m.Command != CourierCommand.Stop && !away)
             {
                 Waiting("AutomationLease");
                 var stopsBefore = Volatile.Read(ref stops);
@@ -246,7 +270,7 @@ public sealed class CourierFollower(string directory, Func<CourierSettings> sett
             }
             // Stop reads no bags: it moves nothing, and a stalled read must never keep a run from pausing. Only Stop leaves it unset.
             InventoryView before = null!;
-            if (m.Command != CourierCommand.Stop)
+            if (m.Command != CourierCommand.Stop && !away)
             {
                 Waiting("CarrierBags");
                 before = await Observe(observation: true);
@@ -450,7 +474,15 @@ public sealed class CourierFollower(string directory, Func<CourierSettings> sett
                     evidence = shippedProof;
                     information?.Invoke($"{m.Run}/{shipped.Command.Step} carrier settled its send from its own receipt ({m.Step}).");
                     break;
+                case CourierCommand.ReturnHome when m.Detach && ledger.Units.IsEmpty && ledger.Unconfirmed == null:
+                    // The run holds nothing here and no hand-off is open, so nothing the journey does can touch custody: the
+                    // receipt answers now and the carrier travels on in the background, holding the lease and suppression.
+                    // The trade hold stays with the run until Finish releases it.
+                    StartHomeward(cfg, m, ledger.Start);
+                    break;
                 case CourierCommand.ReturnHome:
+                    if (m.Detach)
+                        warning($"{m.Run}/{m.Step} ReturnHomeNotDetached: the ledger holds {Held(ledger)}{(ledger.Unconfirmed is { } open ? $", hand-off {open} unconfirmed" : "")}; returning before answering.");
                     await ReturnHomeAsync(cfg, m, ledger.Start);
                     // World arrival and bell range can be reached while Lifestream is still finishing its travel; the
                     // receipt waits (bounded) for Lifestream to settle, so the owner's next step does not meet a carrier still moving.
@@ -491,6 +523,103 @@ public sealed class CourierFollower(string directory, Func<CourierSettings> sett
             }
             finally{try{if(refused || stopped || PausedRun())Release();DescribeLease();}finally{gate.Release();}}
         }
+    }
+    private bool HomewardOf(Guid run) => Volatile.Read(ref homeward) is { } h && h.Run == run && !h.Travel.IsCompleted;
+    /// <summary>
+    /// Sets a detached return off from inside its ReturnHome command (holding the gate), taking the command's automation
+    /// lease and AutoRetainer suppression with it. It runs inline until its first wait, so the receipt follows its departure.
+    /// </summary>
+    private void StartHomeward(CourierSettings cfg, CourierMessage m, CourierPosition? start)
+    {
+        var h = new Homeward(m.Run, m.Step, Volatile.Read(ref stops), Interlocked.Exchange(ref lease, null), Interlocked.Exchange(ref suppress, null));
+        lock (homewardSync) Volatile.Write(ref homeward, h);
+        h.Travel = TravelHomeAsync(h, cfg, m, start);
+        _ = h.Travel.ContinueWith(_ => EndHomeward(h), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+    private async Task TravelHomeAsync(Homeward h, CourierSettings cfg, CourierMessage m, CourierPosition? start)
+    {
+        bool May() => !h.Superseded && !disposed && Volatile.Read(ref stops) == h.Stops &&
+            settings() is { } current && current.CarrierOptIn && current.IsPaired(m.Owner) &&
+            CourierPlanner.Exact(current.Carrier, m.Carrier);
+        CourierGame.Step.Value = m.Step;
+        CourierGame.CanContinue.Value = May;
+        try
+        {
+            await ReturnHomeAsync(cfg, m, start);
+            if (await CourierBusyGate.WaitIdleAsync(null, lifestreamBusy, () => !May(), CourierBusyGate.Budget) is { } unsettled && May())
+                warning($"{m.Run}/{m.Step} ReturnHomeUnsettled: {unsettled.Code}: {unsettled.Detail}; the carrier is home.");
+            information?.Invoke($"{m.Run}/{m.Step} carrier home (detached return).");
+        }
+        catch (Exception e)
+        {
+            // The run's custody was empty when it set off, so a return that stops short strands no goods: the carrier is
+            // simply left where the journey ended, exactly as a failed ReturnHome always was.
+            warning(h.Superseded ? $"{m.Run}/{m.Step} CarrierReturnSuperseded: a later run took the carrier ({(e as CourierFault)?.Code ?? e.GetType().Name})."
+                : $"{m.Run}/{m.Step} DetachedReturnHomeStopped: {(e as CourierFault)?.Code ?? e.GetType().Name}: {e.Message}; the carrier stays where it is.");
+        }
+        finally
+        {
+            // Ensure any late timed-out port call observes cancellation on its next tick.
+            h.Superseded = true;
+        }
+    }
+    /// <summary>Ends a detached return's hold on its locks once it stops travelling, unless a later command took them back.</summary>
+    private void EndHomeward(Homeward? h, bool force = false)
+    {
+        if (h == null) return;
+        h.Superseded = true;
+        IDisposable? heldLease, heldSuppression;
+        lock (homewardSync)
+        {
+            if (ReferenceEquals(homeward, h)) Volatile.Write(ref homeward, null);
+            heldLease = h.Lease; heldSuppression = h.Suppress; h.Lease = h.Suppress = null;
+        }
+        if (heldLease == null && heldSuppression == null) return;
+        void Drop() { try { heldSuppression?.Dispose(); } finally { heldLease?.Dispose(); } }
+        deferredReleases.TryAdd(Drop, 0);
+        void Once() { if (deferredReleases.TryRemove(Drop, out _)) Drop(); }
+        if (disposed || force) Once(); else calls.WhenSettled(Once);
+    }
+    /// <summary>
+    /// Before a command (holding the gate) that may observe, trade or travel: a detached return of the same run is waited out
+    /// (its receipt already answered, so the run's next step expects the carrier home); another run's is ended at its next
+    /// tick, since that run moves the carrier anyway, and Lifestream is given time to finish a hop already under way. Its locks
+    /// then pass back to this command unless a Stop came between. Null once no return is moving; otherwise the refusal.
+    /// </summary>
+    private async Task<(string Code, string Detail)?> SettleHomewardAsync(CourierSettings cfg, CourierMessage m, Deadline deadline)
+    {
+        if (Volatile.Read(ref homeward) is not { } h) return null;
+        var superseding = h.Run != m.Run;
+        if (superseding && !h.Travel.IsCompleted)
+        {
+            h.Superseded = true;
+            (information ?? warning)($"{h.Run}/{h.Step} CarrierReturnSuperseded: run {m.Run} sent {m.Command} while the carrier was still returning home; the return stops at its next tick.");
+        }
+        var budget = CourierBusyGate.Within(deadline.Expires, TimeSpan.FromSeconds(StepSeconds(cfg, m)));
+        var started = DateTimeOffset.UtcNow;
+        if (await Task.WhenAny(h.Travel, Task.Delay(budget)) != h.Travel)
+            return ("CarrierReturningHome", $"{m.Carrier.CharacterName} was still returning home from run {h.Run} after {budget.TotalSeconds:0}s; {m.Command} was not run.");
+        if (superseding)
+        {
+            var left = budget - (DateTimeOffset.UtcNow - started);
+            if (await CourierBusyGate.WaitIdleAsync(null, lifestreamBusy, () => stopped || disposed, left > TimeSpan.Zero ? left : TimeSpan.Zero) is { } busy)
+                return stopped || disposed ? ("CarrierDisarmed", "Stopped while the superseded return settled.") : busy;
+        }
+        IDisposable? heldLease, heldSuppression;
+        lock (homewardSync)
+        {
+            if (ReferenceEquals(homeward, h)) Volatile.Write(ref homeward, null);
+            heldLease = h.Lease; heldSuppression = h.Suppress; h.Lease = h.Suppress = null;
+        }
+        // A Stop since the return set off dropped the run's locks: these go too, and the command takes its own as usual.
+        if (Volatile.Read(ref stops) != h.Stops || lease != null)
+        {
+            try { heldSuppression?.Dispose(); } finally { heldLease?.Dispose(); }
+            return null;
+        }
+        lease = heldLease;
+        if (suppress == null) suppress = heldSuppression; else heldSuppression?.Dispose();
+        return null;
     }
     // The carrier always ends a run on its home world: at its own meeting bell when one is saved, otherwise back where
     // the run found it if that was an ordinary place on the home world, otherwise wherever the home-world return lands.
@@ -746,6 +875,7 @@ public sealed class CourierFollower(string directory, Func<CourierSettings> sett
             DisposalSteps.DisposeAll(
                 (name,e)=>warning($"[Quartermaster] UnloadStepFailed: courier follower {name}: {e.GetType().Name}: {e.Message}"),
                 [("release",()=>Release(force:true)),
+                 ("detached return",()=>EndHomeward(Volatile.Read(ref homeward))),
                  ..deferredReleases.Keys.Select(release=>("deferred release",(Action)(()=>{if(deferredReleases.TryRemove(release,out _))release();})))]);
         } finally { if (drained) gate.Release(); }
     }
