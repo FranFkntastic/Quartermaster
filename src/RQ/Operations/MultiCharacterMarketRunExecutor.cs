@@ -475,17 +475,25 @@ public sealed class MultiCharacterMarketRunExecutor
             pending = courier.AutoResume is { Pending: true } view && view.Run == runId ? view : null;
             return pending is not null || courier.IsActive;
         }
-        var graceUntil = DateTime.UtcNow + AutoResumeGrace;
-        while (!Resuming(out _) && DateTime.UtcNow < graceUntil && Volatile.Read(ref stopping) == 0)
-            await Task.Delay(PollInterval).ConfigureAwait(false);
         var waited = false;
-        while (Volatile.Read(ref stopping) == 0 && Resuming(out var pending))
+        while (Volatile.Read(ref stopping) == 0)
         {
-            waited = true;
-            Status = pending is { } view
-                ? $"Supply interrupted · auto-resuming in {view.DueInSeconds}s ({view.Attempt}/{view.MaxAttempts})"
-                : "Carrying supply (resumed)";
-            await Task.Delay(PollInterval).ConfigureAwait(false);
+            var graceUntil = DateTime.UtcNow + AutoResumeGrace;
+            while (!Resuming(out _) && DateTime.UtcNow < graceUntil && Volatile.Read(ref stopping) == 0)
+                await Task.Delay(PollInterval).ConfigureAwait(false);
+            if (!Resuming(out _))
+                break;
+            while (Volatile.Read(ref stopping) == 0 && Resuming(out var pending))
+            {
+                waited = true;
+                Status = pending is { } view
+                    ? $"Supply interrupted · auto-resuming in {view.DueInSeconds}s ({view.Attempt}/{view.MaxAttempts})"
+                    : "Carrying supply (resumed)";
+                await Task.Delay(PollInterval).ConfigureAwait(false);
+            }
+            // If the resumed attempt also ended Interrupted, give the scheduler its tick before treating it as final.
+            if (courier.Run is not { State: "Interrupted" } current || current.Run != runId)
+                break;
         }
         if (Volatile.Read(ref stopping) != 0)
             courier.Stop();
