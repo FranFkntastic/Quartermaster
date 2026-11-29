@@ -8,16 +8,20 @@ using InventoryType = FFXIVClientStructs.FFXIV.Client.Game.InventoryType;
 
 namespace RQ.Automation;
 
-/// <summary>Thin adapter: only the pinned Franthropy session performs game actions.</summary>
+/// <summary>
+/// Thin adapter: the pinned Franthropy session performs game actions, except the read-only Sale
+/// History glance (<see cref="RetainerSaleHistoryVisit"/>) each retainer gets once per run.
+/// </summary>
 internal sealed class MarketRunLiveDriver(
     IRetainerAutomationSession session, RetainerLiveDriver transferDriver,
     OperationJournal journal, RetainerCacheRepository cache, PlayerInventoryCacheRepository playerCache,
     AutomationLease automation, Func<OwnerScope> currentOwner, Func<uint, string> itemName,
     Action<string>? warning = null, ISaddlebagRetrievalDriver? saddlebag = null,
     Func<IReadOnlyDictionary<uint, int>>? cachedSaddlebag = null, Action<string>? information = null,
-    Func<uint, int>? maxStackSize = null) : IMarketRunDriver
+    Func<uint, int>? maxStackSize = null, RetainerSaleHistoryVisit? saleHistory = null) : IMarketRunDriver
 {
     private readonly Action<string>? logWarning = warning;
+    private readonly HashSet<ulong> saleHistoryVisited = [];
     private static readonly InventoryType[] Bags = [InventoryType.Inventory1, InventoryType.Inventory2, InventoryType.Inventory3, InventoryType.Inventory4];
     private readonly MarketRunDeadline deadline = new(TimeSpan.FromSeconds(15));
     private readonly MarketRunDeadline routeDeadline = new(MarketRunDeadline.RetainerListTimeout);
@@ -43,6 +47,7 @@ internal sealed class MarketRunLiveDriver(
         gatherLease = lease;
         runAuthority = hasAuthority;
         owner = currentOwner();
+        saleHistoryVisited.Clear();
         RequireSessionAuthority();
     }
 
@@ -89,9 +94,16 @@ internal sealed class MarketRunLiveDriver(
     public async Task OpenAsync(ulong id, string name, CancellationToken token)
     {
         RequireSessionAuthority();
+        var opening = System.Diagnostics.Stopwatch.StartNew();
         Require(await session.OpenRetainerAsync(new(id, name), token).ConfigureAwait(false));
         RequireSessionAuthority();
         retainerId = id; retainerName = name;
+        // Once per retainer per run (a top-up revisit skips it); never fails the visit.
+        if (saleHistory is not null && saleHistoryVisited.Add(id))
+        {
+            await saleHistory.CaptureAsync(id, name, opening.Elapsed, token).ConfigureAwait(false);
+            RequireSessionAuthority();
+        }
         Require(await session.OpenSellingListAsync(token).ConfigureAwait(false));
     }
     public async Task<IReadOnlyList<RetainerMarketListingTarget>> ListingsAsync(CancellationToken token)

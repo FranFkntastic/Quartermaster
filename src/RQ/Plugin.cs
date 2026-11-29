@@ -40,6 +40,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly IFramework framework;
     private readonly FrameTimings updateTimings;
     private readonly IPlayerState playerState;
+    private readonly RetainerSaleHistoryVisit saleHistoryVisit;
     private readonly ComplicatedMarketBoardCompetitionClient marketCompetition;
     private readonly PluginConfiguration configuration;
     private readonly string providerInstanceId = Guid.NewGuid().ToString("N");
@@ -265,11 +266,16 @@ public sealed class Plugin : IDalamudPlugin
             cachedSaddlebag: CountCachedSaddlebagItems,
             information: message => log.Information(message));
         var marketRunStore = new MarketRunStore(Path.Combine(configDirectory, "market-run.json"));
+        // Sale History is only worth opening when MarketMafioso is loaded to record it.
+        saleHistoryVisit = new(framework, gameGui, dataManager, addonLifecycle,
+            () => pluginInterface.InstalledPlugins.Any(p => p.IsLoaded && p.InternalName == "MarketMafioso"),
+            message => log.Warning(message));
         marketRuns = new(new MarketRunLiveDriver(retainerSession, driver, journal, cache, playerInventory,
                 automation, CurrentOwner, id => dataManager.GetExcelSheet<Lumina.Excel.Sheets.Item>().GetRowOrDefault(id)?.Name.ToString() ?? $"Item {id}", message => log.Warning(message),
                 saddlebagDriver, CountCachedSaddlebagItems, message => log.Information(message),
                 id => dataManager.GetExcelSheet<Lumina.Excel.Sheets.Item>().GetRowOrDefault(id)?.StackSize is > 0 and var size
-                    ? checked((int)size) : throw new InvalidOperationException($"Stack size unavailable for item {id}.")),
+                    ? checked((int)size) : throw new InvalidOperationException($"Stack size unavailable for item {id}."),
+                saleHistoryVisit),
             automation, RunningListingPlan, marketRunStore.Save, autoRetainerSuppression, clear: marketRunStore.Clear, warning: message => log.Warning(message),
             information: message => log.Information(message), retainerRoster: cache.Snapshot);
         marketRuns.Restore(marketRunStore.Load());
@@ -1095,6 +1101,7 @@ public sealed class Plugin : IDalamudPlugin
             ("market competition", marketCompetition.Dispose),
             ("listing navigation", listingNavigation.Dispose),
             ("market runs", () => marketRuns.CancelAndWait(TimeSpan.FromSeconds(2))),
+            ("sale history visit", saleHistoryVisit.Dispose),
             ("active transfer", () => window.CancelAndWaitForActiveTransfer(TimeSpan.FromSeconds(2))),
             ("inventory mover", inventoryMover.Dispose),
             ("retainer bell route", retainerBellRoute.Dispose),
