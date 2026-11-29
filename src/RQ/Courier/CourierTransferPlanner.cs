@@ -178,7 +178,7 @@ public static class CourierTransferPlanner
         if (packed.Count > 1 && ordered.Count > 1 && stacksFor[^1].All(s => s.IsGil))
         {
             var primaryGil = packed[0].Where(s => s.IsGil).ToList();
-            if (primaryGil.Count > 0 && packed[0].Count > primaryGil.Count)
+            if (primaryGil.Count > 0 && packed[0].Length > primaryGil.Count)
             {
                 packed[0] = [.. packed[0].Where(s => !s.IsGil)];
                 packed[^1] = [.. packed[^1], .. primaryGil];
