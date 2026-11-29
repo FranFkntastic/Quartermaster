@@ -40,18 +40,18 @@ internal static class MarketRunPresentation
     }
 
     /// <summary>
-    /// One evaluation over every character of a multi-character plan: every character's retainers, and each item totalled
-    /// across them (the owner's own run, with its stow and move figures, stands in for the owner). Items an unobserved
-    /// character lists add that character's planned units and leave their listed and stock figures unknown.
+    /// One evaluation over every character of a multi-character plan, after the supply leg lands: every character's
+    /// retainers, and each item totalled across them, from <paramref name="post"/> so listings, reserves and craft all
+    /// reflect the courier transfers (a unit moved is counted once, at its destination). The logged-in character's stow
+    /// and move figures come from <paramref name="owner"/>. Items an unobserved character lists add that character's
+    /// planned units and leave their listed and stock figures unknown.
     /// </summary>
-    internal static MarketRunEvaluation Combine(ListingPlan plan, MultiCharacterMarketRunPlan multi, MarketRunEvaluation owner,
-        OwnerScope? local = null)
+    internal static MarketRunEvaluation Combine(ListingPlan plan, MultiCharacterMarketRunPlan multi, MultiCharacterPostSupply post,
+        MarketRunEvaluation owner, OwnerScope? local = null)
     {
         // `owner` is the logged-in character's run: the plan owner's unless a participant opened a shared plan.
         var here = local ?? plan.Owner;
-        var runs = multi.PerCharacterRuns
-            .Select(run => ListingPlanCatalog.SameCharacter(run.Character, here) ? owner : run.Run)
-            .ToList();
+        var runs = post.Runs.Select(run => run.After).ToList();
         if (!multi.PerCharacterRuns.Any(run => ListingPlanCatalog.SameCharacter(run.Character, here))) runs.Insert(0, owner);
         var unobserved = new Dictionary<(uint, ItemQualityPolicy), (int Units, string? Reason)>();
         foreach (var character in multi.UnobservedCharacters)
@@ -61,19 +61,15 @@ internal static class MarketRunPresentation
                 var prior = unobserved.GetValueOrDefault(key);
                 unobserved[key] = (prior.Units + a.DesiredUnits, prior.Reason ?? $"{character.CharacterName} has not been observed on this client.");
             }
-        // Only units from beyond a source's reserve lower the craft need; units drawn from a reserve move it to the source.
-        var suppliedByItem = multi.SupplyTransfers
-            .GroupBy(t => (t.ItemId, t.Quality))
-            .ToDictionary(g => g.Key, g => g.Sum(t => t.AboveReserveQuantity));
+        // Post-supply runs already move craft need: a destination's filled listings drop theirs, and a source's reserve
+        // drawn down by the courier raises its own, so only units from beyond a reserve lower the total.
         var ownItems = owner.Items.ToDictionary(i => (i.ItemId, i.Quality));
         var items = runs.SelectMany(run => run.Items).GroupBy(i => (i.ItemId, i.Quality)).Select(g =>
         {
             var first = g.First();
             var own = ownItems.GetValueOrDefault(g.Key);
             var missing = unobserved.TryGetValue(g.Key, out var gap) ? gap.Reason : null;
-            var rawCraft = MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.CraftUnits));
-            var supplied = suppliedByItem.GetValueOrDefault(g.Key);
-            var netCraft = rawCraft.IsKnown ? Evidence.Known(Math.Max(0, rawCraft.Value - supplied)) : rawCraft;
+            var netCraft = MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.CraftUnits));
             return new MarketRunItem(first.ItemId, first.ItemName, first.Quality, g.Sum(i => i.PlannedUnits) + gap.Units,
                 MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.ListedUnits), missing),
                 MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.SpareUnits), missing),
@@ -91,7 +87,7 @@ internal static class MarketRunPresentation
                 Evidence.Unknown<int>(reason), Evidence.Unknown<int>(reason), null, 0, Evidence.Unknown<int>(reason), Evidence.Known(0)));
         }
         var craft = runs.SelectMany(run => run.CraftQueue).GroupBy(l => (l.ItemId, l.Quality))
-            .Select(g => g.First() with { Quantity = Math.Max(0, g.Sum(l => l.Quantity) - suppliedByItem.GetValueOrDefault(g.Key)) })
+            .Select(g => g.First() with { Quantity = g.Sum(l => l.Quantity) })
             .Where(l => l.Quantity > 0)
             .ToArray();
         return new MarketRunEvaluation(plan.Id, plan.Revision, runs.SelectMany(run => run.Retainers).ToArray(),

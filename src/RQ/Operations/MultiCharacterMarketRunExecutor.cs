@@ -46,6 +46,8 @@ public sealed class MultiCharacterMarketRunRecord
     /// <summary>Set when the run restocked one retainer of the plan on the fly; null for a whole-plan run.</summary>
     public ulong? RetainerId { get; set; }
     public string RetainerName { get; set; } = string.Empty;
+    /// <summary>Set when the run restocked one character of the plan on the fly; empty for a whole-plan or retainer run.</summary>
+    public string CharacterName { get; set; } = string.Empty;
     public DateTime? StartedAtUtc { get; set; }
     public DateTime? FinishedAtUtc { get; set; }
     /// <summary>Running, Completed, Failed, Stopped, Cancelled, Refused, or Interrupted (a reload during the run).</summary>
@@ -180,7 +182,7 @@ public sealed class MultiCharacterMarketRunExecutor
                 return Task.CompletedTask;
             Interlocked.Exchange(ref running, 1);
             Interlocked.Exchange(ref stopping, 0);
-            return ActiveTask = Task.Run(() => RunCoreAsync(plan, reorganizeRetainers, null));
+            return ActiveTask = Task.Run(() => RunCoreAsync(plan, reorganizeRetainers, null, null));
         }
     }
 
@@ -207,9 +209,49 @@ public sealed class MultiCharacterMarketRunExecutor
             }
             Interlocked.Exchange(ref running, 1);
             Interlocked.Exchange(ref stopping, 0);
-            return ActiveTask = Task.Run(() => RunCoreAsync(plan, false, retainerId));
+            return ActiveTask = Task.Run(() => RunCoreAsync(plan, false, retainerId, null));
         }
     }
+
+    /// <summary>
+    /// Restocks and reprices every retainer of one <paramref name="character"/> of <paramref name="plan"/> on the fly,
+    /// over that character's slice: the plan is not changed, no other character is listed on, and nothing is stowed or
+    /// reorganized. The logged-in character with no courier supply runs as one <see cref="MarketRunExecutor.RunAsync"/>
+    /// directly; any other carries only that character's shortfall first, logs in on it, lists, and returns.
+    /// </summary>
+    public Task RunCharacterAsync(ListingPlan plan, OwnerScope character, bool draftDirty = false)
+    {
+        lock (gate)
+        {
+            if (draftDirty || !CanStart || !character.HasStableIdentity)
+                return Task.CompletedTask;
+            var snapshot = runtime();
+            var start = snapshot.Owner;
+            if (start.HasStableIdentity && ListingPlanCatalog.SameCharacter(character, start) &&
+                CharacterSupply(plan, character, snapshot).Count == 0)
+            {
+                var slice = LocalCharacterSlice(plan, start);
+                return markets.RunAsync(slice, MarketRunPlanner.Evaluate(slice, snapshot.Browser), false, false, []);
+            }
+            Interlocked.Exchange(ref running, 1);
+            Interlocked.Exchange(ref stopping, 0);
+            var target = character with { };
+            return ActiveTask = Task.Run(() => RunCoreAsync(plan, false, null, target));
+        }
+    }
+
+    /// <summary>The slice the logged-in <paramref name="character"/> runs: the plan itself for its owner on a single-character plan.</summary>
+    internal static ListingPlan LocalCharacterSlice(ListingPlan plan, OwnerScope character) =>
+        !ListingPlanCatalog.IsMultiCharacter(plan) && ListingPlanCatalog.SameCharacter(character, plan.Owner)
+            ? plan
+            : ListingPlanCatalog.ForCharacter(plan, character);
+
+    /// <summary>The plan's courier transfers to <paramref name="character"/>; empty when the plan needs no orchestration.</summary>
+    internal IReadOnlyList<MultiCharacterSupplyTransfer> CharacterSupply(ListingPlan plan, OwnerScope character, QuartermasterRuntimeSnapshot snapshot) =>
+        !RequiresOrchestration(plan)
+            ? []
+            : MultiCharacterMarketRunPlanner.Evaluate(plan, Projections(snapshot, plan)).SupplyTransfers
+                .Where(t => ListingPlanCatalog.SameCharacter(t.Destination, character)).ToArray();
 
     /// <summary>
     /// The single-retainer slice as the logged-in <paramref name="character"/> runs it: on the plan owner of a
@@ -217,11 +259,7 @@ public sealed class MultiCharacterMarketRunExecutor
     /// checks resolve the same owner.
     /// </summary>
     internal static ListingPlan LocalRetainerSlice(ListingPlan plan, ulong retainerId, OwnerScope character) =>
-        ListingPlanCatalog.ForRetainer(
-            !ListingPlanCatalog.IsMultiCharacter(plan) && ListingPlanCatalog.SameCharacter(character, plan.Owner)
-                ? plan
-                : ListingPlanCatalog.ForCharacter(plan, character),
-            retainerId);
+        ListingPlanCatalog.ForRetainer(LocalCharacterSlice(plan, character), retainerId);
 
     /// <summary>
     /// The courier supply one retainer's run needs: the whole plan's transfers to the retainer's character, capped per
@@ -286,7 +324,7 @@ public sealed class MultiCharacterMarketRunExecutor
         try { ActiveTask?.Wait(timeout); } catch (AggregateException) { }
     }
 
-    private async Task RunCoreAsync(ListingPlan plan, bool reorganizeRetainers, ulong? retainerId)
+    private async Task RunCoreAsync(ListingPlan plan, bool reorganizeRetainers, ulong? retainerId, OwnerScope? characterOnly)
     {
         var start = currentCharacter();
         var record = new MultiCharacterMarketRunRecord
@@ -296,6 +334,7 @@ public sealed class MultiCharacterMarketRunExecutor
             RetainerName = retainerId is { } id
                 ? plan.Assignments.Where(a => a.RetainerId == id).Select(a => a.RetainerName).FirstOrDefault(n => !string.IsNullOrWhiteSpace(n)) ?? $"Retainer {id}"
                 : string.Empty,
+            CharacterName = characterOnly?.CharacterName ?? string.Empty,
         };
         AutoRetainerSuppression.Scope? scope = null;
         try
@@ -314,6 +353,14 @@ public sealed class MultiCharacterMarketRunExecutor
                 record.Characters = [new CharacterMarketRunOutcome { Character = character with { }, CharacterName = character.CharacterName }];
                 if (!Projections(snapshot, plan).ContainsKey(character.LocalContentId ?? 0))
                     Add(record, $"{character.CharacterName} has not been observed on this client: {record.RetainerName} is evaluated once logged in.");
+            }
+            else if (characterOnly is { } only)
+            {
+                // One character: only it runs, and only the courier supply bound for it is carried.
+                transfers = CharacterSupply(plan, only, snapshot);
+                record.Characters = [new CharacterMarketRunOutcome { Character = only with { }, CharacterName = only.CharacterName }];
+                if (!Projections(snapshot, plan).ContainsKey(only.LocalContentId ?? 0))
+                    Add(record, $"{only.CharacterName} has not been observed on this client: it is evaluated once logged in.");
             }
             else
             {
@@ -340,7 +387,7 @@ public sealed class MultiCharacterMarketRunExecutor
                 ThrowIfStopping();
                 if (!ListingPlanCatalog.SameCharacter(currentCharacter(), outcome.Character))
                     await SwitchAsync(outcome.Character).ConfigureAwait(false);
-                await ListAsync(record, plan, outcome, reorganizeRetainers, retainerId).ConfigureAwait(false);
+                await ListAsync(record, plan, outcome, reorganizeRetainers, retainerId, characterOnly is not null).ConfigureAwait(false);
                 // A run that ended unclean keeps its character: its unconfirmed moves are reviewed there.
                 if (outcome.State is not ("Completed" or "NothingToDo" or "Failed"))
                     throw new StopRunException(outcome.State == "Cancelled" ? "Cancelled" : "Stopped",
@@ -512,7 +559,7 @@ public sealed class MultiCharacterMarketRunExecutor
     // ---- Phase 2: per-character market runs --------------------------------------------------------
 
     private async Task ListAsync(MultiCharacterMarketRunRecord record, ListingPlan plan, CharacterMarketRunOutcome outcome, bool reorganizeRetainers,
-        ulong? retainerId)
+        ulong? retainerId, bool listOnly)
     {
         var character = outcome.Character;
         outcome.State = "Running";
@@ -536,9 +583,7 @@ public sealed class MultiCharacterMarketRunExecutor
                     throw new StopRunException("Stopped", "The Listing Plan changed; the run stopped before the next character.");
                 slice = retainerId is { } retainer
                     ? LocalRetainerSlice(latest, retainer, snapshot.Owner)
-                    : !ListingPlanCatalog.IsMultiCharacter(latest) && ListingPlanCatalog.SameCharacter(snapshot.Owner, latest.Owner)
-                        ? latest
-                        : ListingPlanCatalog.ForCharacter(latest, snapshot.Owner);
+                    : LocalCharacterSlice(latest, snapshot.Owner);
                 evaluation = MarketRunPlanner.Evaluate(slice, snapshot.Browser);
                 var bagsObserved = InventoryScanner.PlayerBags.All(bag =>
                     snapshot.PlayerStorage.ObservedSources.Contains(bag.ToString(), StringComparer.Ordinal));
@@ -578,8 +623,8 @@ public sealed class MultiCharacterMarketRunExecutor
             await Task.Delay(PollInterval).ConfigureAwait(false);
         }
 
-        // A single-retainer restock only lists: nothing is stowed or relocated.
-        ItemPlacementRule[] placements = retainerId is null
+        // A single-retainer or single-character restock only lists: nothing is stowed or relocated.
+        ItemPlacementRule[] placements = retainerId is null && !listOnly
             ? PlacementCatalog.OwnerPlacements(snapshot.State, character).Select(PlacementCatalog.Copy).ToArray()
             : [];
         var before = markets.Result;
