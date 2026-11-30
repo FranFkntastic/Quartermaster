@@ -508,10 +508,10 @@ internal sealed class MarketRunLiveDriver(
             {
                 Guard();
                 var result = await market.deadline.RunAsync(t => inner.DepositAsync(stack, quantity, t)).ConfigureAwait(false);
-                // A dropped dispatch shows no movement through the verifier's window and late tail. With the source
+                // A dropped dispatch shows no movement (DepositNotAccepted or VerificationWindowExpired). With the source
                 // stack still intact this attempt moved nothing; the coordinator retries or settles it and marks the
                 // run uncertain itself if a later read disagrees.
-                var zeroMovement = !result.Success && result.Transferred == 0 && result.Code == "VerificationWindowExpired" &&
+                var zeroMovement = !result.Success && result.Transferred == 0 && TransferCoordinator.IsZeroMovementDepositCode(result.Code) &&
                     await SourceIntactAsync(stack).ConfigureAwait(false);
                 receipt.Outcome = result.Success && result.Transferred > 0 ? MarketMutationOutcome.Committed :
                     result.Code == "NoCapacity" || zeroMovement ? MarketMutationOutcome.Unchanged : MarketMutationOutcome.Indeterminate;
