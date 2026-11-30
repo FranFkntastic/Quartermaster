@@ -576,13 +576,13 @@ internal sealed class ListingWorkspace
         var rounding = ImGui.GetStyle().FrameRounding;
         draw.AddRectFilled(origin, origin + new Vector2(width, height), TerraceEditor.InsetBg, rounding);
         draw.AddRect(origin, origin + new Vector2(width, height), TerraceEditor.InsetBorder, rounding);
-        ImGui.BeginGroup();
         ImGui.SetCursorScreenPos(origin + pad);
+        ImGui.BeginGroup();
         TerraceEditor.CardHeader(name, $"Floor {floor:N0}", inner);
         TerraceEditor.DrawStepsText(steps, false, inner, QuartermasterPalette.Info);
+        ImGui.EndGroup();
         ImGui.SetCursorScreenPos(origin);
         ImGui.Dummy(new Vector2(width, height));
-        ImGui.EndGroup();
     }
 
     /// <summary>The characters whose retainers the table shows: the logged-in one first, then the others the plan lists on or opened.</summary>

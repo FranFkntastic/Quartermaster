@@ -583,10 +583,12 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
     internal static void CardHeader(string title, string? sub, float width)
     {
         var x = ImGui.GetCursorPosX();
+        var y = ImGui.GetCursorPosY();
         ImGui.TextUnformatted(title);
         if (string.IsNullOrEmpty(sub)) return;
         ImGui.SameLine(0, 0);
-        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX() + (8 * Scale), x + width - ImGui.CalcTextSize(sub).X));
+        // A card placed beside another starts mid-line, where SameLine would return to the neighbour's row, not the title's.
+        ImGui.SetCursorPos(new Vector2(Math.Max(ImGui.GetCursorPosX() + (8 * Scale), x + width - ImGui.CalcTextSize(sub).X), y));
         ImGui.TextDisabled(sub);
     }
 
