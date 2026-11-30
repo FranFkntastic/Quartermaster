@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text.Json;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility;
 using Franthropy.Dalamud.AgentBridge;
 using RQ.Domain;
 using RQ.Planning;
@@ -9,14 +10,13 @@ using RQ.Planning;
 namespace RQ.UI;
 
 /// <summary>
-/// The terracing editor shared by the plan default popover and the Market ladder popup: Terraces, Rise and Ceiling as
+/// The terracing editor shared by the Terracing panel's plan default and selected item cards: Terraces, Rise and Ceiling as
 /// three plain fields (any two held, the third auto), the Shape curve, Rounding and Layout. Which field was typed last
 /// and the value a field gave up when it was displaced are transient editing state; only the spec is stored, through the
 /// commit callback of the latest draw.
 /// </summary>
 internal sealed class TerraceEditor(string bridgeId, bool planLevel)
 {
-    private const float FieldWidth = 82;
     private static readonly TerraceField[] Fields = [TerraceField.Terraces, TerraceField.Rise, TerraceField.Ceiling];
     internal static readonly string[] Presets = ["Even", "Front", "Back", "Bell"];
     private static readonly string[] RoundingLabels = ["Exact", "100", "1,000", "5,000", "10,000"];
@@ -189,50 +189,90 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
         Commit();
     }
 
-    /// <summary>The Terraces / Rise / Ceiling grid. Ceiling is +% only at plan level.</summary>
-    public void DrawFields(AgentBridgeUiReviewRegistry? registry)
+    /// <summary>
+    /// The Terraces / Rise / Ceiling grid: three equal boxed cells across <paramref name="width"/>, each with its label,
+    /// the AUTO tag (or the swap button) and a right-aligned value. The auto cell is dimmer with a dashed border. Ceiling
+    /// is +% only at plan level.
+    /// </summary>
+    public void DrawFields(AgentBridgeUiReviewRegistry? registry, float width)
     {
-        if (!ImGui.BeginTable("##terrace-fields", 3, ImGuiTableFlags.SizingFixedFit)) return;
-        try
+        var s = Scale;
+        var gap = 6 * s;
+        var pad = 5 * s;
+        var cell = Math.Max(40 * s, (width - (2 * gap)) / 3);
+        var line = ImGui.GetTextLineHeight();
+        var height = pad + line + (3 * s) + ImGui.GetFrameHeight() + pad;
+        var start = ImGui.GetCursorScreenPos();
+        var draw = ImGui.GetWindowDrawList();
+        var auto = PriceTerracePlanner.AutoField(spec);
+        var rounding = ImGui.GetStyle().FrameRounding;
+        for (var k = 0; k < Fields.Length; k++)
         {
-            var auto = PriceTerracePlanner.AutoField(spec);
-            ImGui.TableNextRow();
-            foreach (var field in Fields)
+            var field = Fields[k];
+            var min = start + new Vector2(k * (cell + gap), 0);
+            var max = min + new Vector2(cell, height);
+            if (auto == field)
             {
-                ImGui.TableNextColumn();
-                ImGui.TextDisabled(field.ToString());
-                if (Swappable(field))
-                {
-                    ImGui.SameLine(0, 4);
-                    if (ImGui.SmallButton($"auto##terrace-swap-{field}")) Swap(field);
-                    registry?.RegisterLastButton(Id($"{field.ToString().ToLowerInvariant()}.auto"),
-                        $"Make {field} the auto field, restoring {auto}", true, () => Swap(field), "auto");
-                }
-                else if (auto == field)
-                {
-                    ImGui.SameLine(0, 4);
-                    ImGui.TextColored(QuartermasterPalette.Info, "auto");
-                }
+                draw.AddRectFilled(min, max, StyleColor(ImGuiCol.WindowBg, .45f), rounding);
+                DashedRect(draw, min, max, StyleColor(ImGuiCol.Border, .8f));
             }
-            ImGui.TableNextRow();
-            foreach (var field in Fields)
+            else
             {
-                ImGui.TableNextColumn();
-                DrawField(field, auto == field, registry);
+                draw.AddRectFilled(min, max, InsetBg, rounding);
+                draw.AddRect(min, max, InsetBorder, rounding);
             }
+            ImGui.SetCursorScreenPos(min + new Vector2(pad, pad));
+            ImGui.TextDisabled(field.ToString());
+            if (Swappable(field))
+            {
+                var label = $"auto##terrace-swap-{field}";
+                ImGui.SetCursorScreenPos(new Vector2(max.X - pad - SmallButtonWidth("auto"), min.Y + pad));
+                if (ImGui.SmallButton(label)) Swap(field);
+                registry?.RegisterLastButton(Id($"{field.ToString().ToLowerInvariant()}.auto"),
+                    $"Make {field} the auto field, restoring {auto}", true, () => Swap(field), "auto");
+            }
+            else if (auto == field)
+            {
+                const string tag = "AUTO";
+                draw.AddText(new Vector2(max.X - pad - ImGui.CalcTextSize(tag).X, min.Y + pad),
+                    ImGui.GetColorU32(QuartermasterPalette.Info with { W = .85f }), tag);
+            }
+            ImGui.SetCursorScreenPos(min + new Vector2(pad, pad + line + (3 * s)));
+            DrawField(field, auto == field, registry, cell - (2 * pad));
         }
-        finally { ImGui.EndTable(); }
+        ImGui.SetCursorScreenPos(start);
+        ImGui.Dummy(new Vector2(width, height));
     }
 
-    private void DrawField(TerraceField field, bool auto, AgentBridgeUiReviewRegistry? registry)
+    private void DrawField(TerraceField field, bool auto, AgentBridgeUiReviewRegistry? registry, float width)
     {
         var i = (int)field;
         if (editing != i) text[i] = (Held(field) ?? AutoValue(field)) is { } value ? Format(field, value) : string.Empty;
-        ImGui.SetNextItemWidth(FieldWidth);
-        var dim = auto && editing != i;
-        if (dim) ImGui.PushStyleColor(ImGuiCol.Text, QuartermasterPalette.Dim);
+        var plainCeiling = field == TerraceField.Ceiling && planLevel;
+        var unitLabel = field == TerraceField.Terraces ? null : plainCeiling ? "+%"
+            : Unit(field) == TerraceValueUnit.Gil ? "g" : field == TerraceField.Ceiling ? "+%" : "%";
+        var unitWidth = unitLabel is null ? 0 : (plainCeiling ? ImGui.CalcTextSize(unitLabel).X : SmallButtonWidth(unitLabel)) + (3 * Scale);
+        ImGui.SetNextItemWidth(Math.Max(24 * Scale, width - unitWidth));
+        // ImGui has no right-aligned input: while not being edited the value is drawn right-aligned over a blank field.
+        var overlay = editing != i;
+        if (overlay) ImGui.PushStyleColor(ImGuiCol.Text, Vector4.Zero);
         var enter = ImGui.InputText($"##terrace-{field}", ref text[i], 24, ImGuiInputTextFlags.EnterReturnsTrue | ImGuiInputTextFlags.AutoSelectAll);
-        if (dim) ImGui.PopStyleColor();
+        if (overlay)
+        {
+            ImGui.PopStyleColor();
+            if (text[i].Length > 0)
+            {
+                var min = ImGui.GetItemRectMin();
+                var max = ImGui.GetItemRectMax();
+                var size = ImGui.CalcTextSize(text[i]);
+                var padding = ImGui.GetStyle().FramePadding;
+                var draw = ImGui.GetWindowDrawList();
+                draw.PushClipRect(min, max, true);
+                draw.AddText(new Vector2(Math.Max(min.X + padding.X, max.X - padding.X - size.X), min.Y + padding.Y),
+                    ImGui.GetColorU32(auto ? QuartermasterPalette.Info : ImGui.GetStyle().Colors[(int)ImGuiCol.Text]), text[i]);
+                draw.PopClipRect();
+            }
+        }
         if (ImGui.IsItemActivated()) editing = i;
         var done = enter || ImGui.IsItemDeactivatedAfterEdit();
         var name = field.ToString().ToLowerInvariant();
@@ -252,16 +292,18 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
             editing = -1;
             Type(field, text[i]);
         }
-        if (field == TerraceField.Terraces) return;
-        ImGui.SameLine(0, 2);
-        if (field == TerraceField.Ceiling && planLevel)
+        if (unitLabel is null) return;
+        ImGui.SameLine(0, 3 * Scale);
+        if (plainCeiling)
         {
-            ImGui.TextDisabled("+%");
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextDisabled(unitLabel);
             return;
         }
-        var label = Unit(field) == TerraceValueUnit.Gil ? "g" : field == TerraceField.Ceiling ? "+%" : "%";
-        if (ImGui.SmallButton($"{label}##terrace-unit-{field}")) ToggleUnit(field);
-        registry?.RegisterLastButton(Id($"{name}.unit"), $"Switch {field} between gil and percent", true, () => ToggleUnit(field), label);
+        // The small unit toggle sits on the input's text line.
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + ImGui.GetStyle().FramePadding.Y);
+        if (ImGui.SmallButton($"{unitLabel}##terrace-unit-{field}")) ToggleUnit(field);
+        registry?.RegisterLastButton(Id($"{name}.unit"), $"Switch {field} between gil and percent", true, () => ToggleUnit(field), unitLabel);
     }
 
     private string UnitSuffix(TerraceField field) => field == TerraceField.Terraces ? string.Empty
@@ -277,16 +319,24 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
     }
 
     /// <summary>
-    /// The Shape curve: one draggable handle per terrace with its slot share beneath, then the starting shapes. A drag
-    /// first rewrites the stored curve at the current terrace count; every handle is also settable by value via the bridge.
+    /// The Shape curve as a full-width inset panel: a filled area under the line, one hollow draggable handle per terrace
+    /// with its slot count and the anchor item's price at that terrace beneath (only when <paramref name="slots"/> are
+    /// known), then the starting shapes as one segmented group. A drag first rewrites the stored curve at the current
+    /// terrace count; every handle is also settable by value via the bridge.
     /// </summary>
     public void DrawShape(int n, int slots, float width, AgentBridgeUiReviewRegistry? registry)
     {
         if (n < 2) return;
-        const float height = 70, top = 6, bottom = 16, pad = 10;
+        var s = Scale;
+        var line = ImGui.GetTextLineHeight();
+        float height = 110 * s, top = 12 * s, pad = 16 * s;
+        var bottom = (2 * line) + (8 * s);
         var heights = drag?.ToArray() ?? Heights(n);
         if (heights.Length != n) { drag = null; dragIndex = -1; heights = Heights(n); }
         var origin = ImGui.GetCursorScreenPos();
+        var frame = ImGui.GetWindowDrawList();
+        frame.AddRectFilled(origin, origin + new Vector2(width, height), InsetBg, ImGui.GetStyle().FrameRounding);
+        frame.AddRect(origin, origin + new Vector2(width, height), InsetBorder, ImGui.GetStyle().FrameRounding);
         ImGui.InvisibleButton("##terrace-shape", new Vector2(width, height));
         var span = height - top - bottom;
         float X(int i) => origin.X + pad + (i * (width - (2 * pad)) / (n - 1));
@@ -311,26 +361,42 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
             SetShape(shape);
         }
         if (ImGui.IsItemHovered() || ImGui.IsItemActive()) ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeNs);
-        var counts = PriceTerracePlanner.Allocate(slots, n, heights);
         var draw = ImGui.GetWindowDrawList();
-        draw.AddRectFilled(origin, origin + new Vector2(width, height - bottom + 2), ImGui.GetColorU32(ImGuiCol.FrameBg), ImGui.GetStyle().FrameRounding);
-        var line = ImGui.GetColorU32(QuartermasterPalette.Info);
+        var baseline = origin.Y + top + span;
+        var run = QuartermasterPalette.Run;
+        draw.AddLine(new Vector2(origin.X + pad, baseline), new Vector2(origin.X + width - pad, baseline), InsetBorder);
+        for (var i = 1; i < n; i++)
+            draw.AddQuadFilled(new Vector2(X(i - 1), baseline), new Vector2(X(i - 1), Y(heights[i - 1])),
+                new Vector2(X(i), Y(heights[i])), new Vector2(X(i), baseline), ImGui.GetColorU32(run with { W = .13f }));
         for (var i = 0; i < n; i++)
         {
             var point = new Vector2(X(i), Y(heights[i]));
-            draw.AddLine(new Vector2(point.X, origin.Y + top + span), point, ImGui.GetColorU32(new Vector4(.56f, .70f, .85f, .25f)), 3);
-            if (i > 0) draw.AddLine(new Vector2(X(i - 1), Y(heights[i - 1])), point, line, 1.5f);
+            draw.AddLine(new Vector2(point.X, baseline), point, ImGui.GetColorU32(run with { W = .3f }));
+            if (i > 0) draw.AddLine(new Vector2(X(i - 1), Y(heights[i - 1])), point, ImGui.GetColorU32(run), 1.5f * s);
+        }
+        // Counts and prices only when the anchor has slots; they are skipped when the handles sit too close to read them.
+        int[]? counts = null, prices = null;
+        if (slots > 0)
+        {
+            counts = PriceTerracePlanner.Allocate(slots, n, heights);
+            prices = PriceTerracePlanner.LevelPrices(floor, Resolution, n, spec.RoundingGil);
+            var widest = ImGui.CalcTextSize(Short(prices[^1])).X;
+            if ((width - (2 * pad)) / (n - 1) < widest + (4 * s)) counts = prices = null;
         }
         for (var i = 0; i < n; i++)
         {
             var point = new Vector2(X(i), Y(heights[i]));
-            draw.AddCircleFilled(point, i == dragIndex ? 5 : 4, ImGui.GetColorU32(i == dragIndex ? QuartermasterPalette.Run : QuartermasterPalette.Info));
-            if (slots > 0 && n <= 16 && i < counts.Length)
-            {
-                var label = counts[i].ToString(CultureInfo.InvariantCulture);
-                var size = ImGui.CalcTextSize(label);
-                draw.AddText(new Vector2(point.X - (size.X / 2), origin.Y + height - bottom + 2), ImGui.GetColorU32(ImGuiCol.TextDisabled), label);
-            }
+            var radius = (i == dragIndex ? 5.5f : 4.5f) * s;
+            draw.AddCircleFilled(point, radius, InsetBg);
+            if (i == dragIndex) draw.AddCircleFilled(point, radius, ImGui.GetColorU32(run));
+            else draw.AddCircle(point, radius, ImGui.GetColorU32(QuartermasterPalette.Info), 0, 1.5f * s);
+            if (counts is null || prices is null || i >= counts.Length) continue;
+            var count = $"×{counts[i]}";
+            var countSize = ImGui.CalcTextSize(count);
+            draw.AddText(new Vector2(point.X - (countSize.X / 2), baseline + (3 * s)), ImGui.GetColorU32(ImGuiCol.Text), count);
+            var price = Short(prices[i]);
+            var priceSize = ImGui.CalcTextSize(price);
+            draw.AddText(new Vector2(point.X - (priceSize.X / 2), baseline + (3 * s) + line), ImGui.GetColorU32(ImGuiCol.TextDisabled), price);
         }
         registry?.RegisterLastAction(Id("shape"),
             "Terracing Shape: handle heights 0–100, lowest terrace first; set all (handles), one (index + height), or a preset",
@@ -343,13 +409,10 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
                 new("preset", AgentBridgeActionArgumentKind.Enum, Required: false, AllowedValues: Presets),
             ]),
             arguments => SetShapeByValue(arguments, n));
-        foreach (var preset in Presets)
-        {
-            if (ImGui.SmallButton($"{preset}##terrace-preset")) SetShape(PriceTerracePlanner.Preset(preset, n));
-            registry?.RegisterLastButton(Id($"preset.{preset.ToLowerInvariant()}"), $"Set the Shape to {preset}", true,
-                () => SetShape(PriceTerracePlanner.Preset(preset, n)), preset);
-            if (preset != Presets[^1]) ImGui.SameLine(0, 4);
-        }
+        ImGui.Dummy(new Vector2(0, 1 * s));
+        if (Segment("terrace-preset", Presets, -1, i => registry?.RegisterLastButton(Id($"preset.{Presets[i].ToLowerInvariant()}"),
+                $"Set the Shape to {Presets[i]}", true, () => SetShape(PriceTerracePlanner.Preset(Presets[i], n)), Presets[i])) is { } chosen)
+            SetShape(PriceTerracePlanner.Preset(Presets[chosen], n));
     }
 
     private AgentBridgeUiActionResult SetShapeByValue(JsonElement? arguments, int n)
@@ -379,13 +442,17 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
         return AgentBridgeUiActionResult.Fail($"Give handles, index (1–{n}) + height (0–100), or preset.");
     }
 
-    /// <summary>Rounding, then Layout when <paramref name="layoutApplies"/> (a character lists the item on 2+ retainers).</summary>
-    public void DrawRoundingAndLayout(bool layoutApplies, AgentBridgeUiReviewRegistry? registry)
+    /// <summary>
+    /// The Rounding row, then the Multi-retainer layout row when <paramref name="layoutApplies"/> (a character lists the
+    /// item on 2+ retainers): labels left, controls right-aligned across <paramref name="width"/>.
+    /// </summary>
+    public void DrawRoundingAndLayout(bool layoutApplies, float width, AgentBridgeUiReviewRegistry? registry)
     {
-        ImGui.TextDisabled("Rounding");
-        ImGui.SameLine();
+        var comboWidth = 92 * Scale;
+        ImGui.AlignTextToFramePadding();
+        RowLabel("Rounding", width, comboWidth);
         var current = Array.IndexOf(PriceTerraceSpec.RoundingSteps, spec.RoundingGil);
-        ImGui.SetNextItemWidth(82);
+        ImGui.SetNextItemWidth(comboWidth);
         if (ImGui.BeginCombo("##terrace-rounding", current >= 0 ? RoundingLabels[current] : spec.RoundingGil.ToString("N0", CultureInfo.InvariantCulture)))
         {
             for (var i = 0; i < RoundingLabels.Length; i++)
@@ -404,10 +471,8 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
                 return AgentBridgeUiActionResult.Ok($"Rounding is {RoundingLabels[at]}.");
             });
         if (!layoutApplies) return;
-        ImGui.SameLine(0, 12);
-        ImGui.TextDisabled("Layout");
-        ImGui.SameLine();
         string[] layouts = ["Sequential", "Mirrored"];
+        RowLabel("Multi-retainer layout", width, SegmentWidth(layouts));
         if (Segment("terrace-layout", layouts, (int)spec.Layout) is { } layout) SetLayout((TerraceLayout)layout);
         registry?.RegisterLastAction(Id("layout"), "Terracing Layout across one character's retainers", AgentBridgeUiControlKind.Select, true, false,
             string.Join(" | ", layouts.Select((label, i) => i == (int)spec.Layout ? $"[{label}]" : label)),
@@ -436,11 +501,101 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
         Commit();
     }
 
+    private static float Scale => ImGuiHelpers.GlobalScale;
+
+    /// <summary>A style colour with its alpha scaled.</summary>
+    internal static uint StyleColor(ImGuiCol col, float alpha = 1)
+    {
+        var color = ImGui.GetStyle().Colors[(int)col];
+        color.W *= alpha;
+        return ImGui.GetColorU32(color);
+    }
+
+    /// <summary>The recessed panels inside a card (field cells, curve, chart, sample cards): darker than the card.</summary>
+    internal static uint InsetBg => StyleColor(ImGuiCol.WindowBg, .8f);
+    internal static uint InsetBorder => StyleColor(ImGuiCol.Border, .7f);
+
+    internal static float SmallButtonWidth(string label) => ImGui.CalcTextSize(label).X + (ImGui.GetStyle().FramePadding.X * 2);
+
+    /// <summary>Width of a <see cref="Segment"/> group with these options.</summary>
+    internal static float SegmentWidth(IReadOnlyList<string> options) =>
+        options.Sum(SmallButtonWidth) + Math.Max(0, options.Count - 1);
+
+    /// <summary>A dim row label, then the cursor placed so a control <paramref name="controlWidth"/> wide ends at the row's right edge.</summary>
+    internal static void RowLabel(string label, float width, float controlWidth)
+    {
+        var x = ImGui.GetCursorPosX();
+        ImGui.TextDisabled(label);
+        ImGui.SameLine(0, 0);
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX() + (8 * Scale), x + width - controlWidth));
+    }
+
+    private static void DashedRect(ImDrawListPtr draw, Vector2 min, Vector2 max, uint color)
+    {
+        var dash = 3 * Scale;
+        var gap = 2 * Scale;
+        void Dashes(Vector2 from, Vector2 to)
+        {
+            var length = Vector2.Distance(from, to);
+            var direction = (to - from) / Math.Max(1, length);
+            for (var at = 0f; at < length; at += dash + gap)
+                draw.AddLine(from + (direction * at), from + (direction * Math.Min(length, at + dash)), color);
+        }
+        Dashes(min, new Vector2(max.X, min.Y));
+        Dashes(new Vector2(max.X, min.Y), max);
+        Dashes(max, new Vector2(min.X, max.Y));
+        Dashes(new Vector2(min.X, max.Y), min);
+    }
+
+    /// <summary>
+    /// A bordered card <paramref name="width"/> wide on a slightly raised background, sized to what
+    /// <paramref name="body"/> draws (given its inner width). The background goes on a lower draw channel once the body
+    /// is measured, so the card never lags its content.
+    /// </summary>
+    internal static void Card(string id, float width, Action<float> body)
+    {
+        var s = Scale;
+        var pad = new Vector2(10 * s, 8 * s);
+        var origin = ImGui.GetCursorScreenPos();
+        var draw = ImGui.GetWindowDrawList();
+        draw.ChannelsSplit(2);
+        draw.ChannelsSetCurrent(1);
+        ImGui.BeginGroup();
+        ImGui.PushID(id);
+        ImGui.SetCursorScreenPos(origin + pad);
+        ImGui.BeginGroup();
+        body(width - (2 * pad.X));
+        ImGui.EndGroup();
+        ImGui.PopID();
+        var bottom = ImGui.GetItemRectMax().Y + pad.Y;
+        ImGui.SetCursorScreenPos(new Vector2(origin.X, bottom));
+        ImGui.Dummy(new Vector2(width, 0));
+        ImGui.EndGroup();
+        draw.ChannelsSetCurrent(0);
+        var max = new Vector2(origin.X + width, bottom);
+        var rounding = ImGui.GetStyle().FrameRounding;
+        draw.AddRectFilled(origin, max, StyleColor(ImGuiCol.FrameBg, .5f), rounding);
+        draw.AddRect(origin, max, StyleColor(ImGuiCol.Border), rounding);
+        draw.ChannelsMerge();
+    }
+
+    /// <summary>A card header: <paramref name="title"/> left, <paramref name="sub"/> dim and right-aligned.</summary>
+    internal static void CardHeader(string title, string? sub, float width)
+    {
+        var x = ImGui.GetCursorPosX();
+        ImGui.TextUnformatted(title);
+        if (string.IsNullOrEmpty(sub)) return;
+        ImGui.SameLine(0, 0);
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX() + (8 * Scale), x + width - ImGui.CalcTextSize(sub).X));
+        ImGui.TextDisabled(sub);
+    }
+
     /// <summary>
     /// A row of joined small buttons, the selected one lit; returns the clicked index when it differs from the selection.
-    /// The last item drawn is the whole group, so a caller can register it.
+    /// <paramref name="each"/> runs right after each button is drawn (to register it); otherwise the last item drawn is the
+    /// whole group, so a caller can register that.
     /// </summary>
-    internal static int? Segment(string id, IReadOnlyList<string> options, int selected)
+    internal static int? Segment(string id, IReadOnlyList<string> options, int selected, Action<int>? each = null)
     {
         int? clicked = null;
         ImGui.BeginGroup();
@@ -456,6 +611,7 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
             else ImGui.PushStyleColor(ImGuiCol.Text, QuartermasterPalette.Dim);
             if (ImGui.SmallButton($"{options[i]}##{id}-{i}") && !on) clicked = i;
             ImGui.PopStyleColor(on ? 2 : 1);
+            each?.Invoke(i);
             if (i < options.Count - 1) ImGui.SameLine();
         }
         ImGui.PopStyleVar();
@@ -463,23 +619,44 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
         return clicked;
     }
 
-    /// <summary>Width of a <see cref="CaretButton"/> with this label.</summary>
-    internal static float CaretButtonWidth(string label) =>
-        ImGui.CalcTextSize(label).X + (ImGui.GetStyle().FramePadding.X * 2) + (ImGui.GetFontSize() * .5f) + 6;
+    private static float GlyphWidth => ((4 * 2.5f) + 3) * Scale;
 
-    /// <summary>A framed pill with its label left and a caret right: pointing down when open, right when closed.</summary>
-    internal static bool CaretButton(string id, string label, bool open)
+    /// <summary>Width of a <see cref="TerracePill"/> with this label.</summary>
+    internal static float TerracePillWidth(string label) =>
+        (ImGui.GetStyle().FramePadding.X * 2) + GlyphWidth + (5 * Scale) + ImGui.CalcTextSize(label).X + (6 * Scale) + (ImGui.GetFontSize() * .5f);
+
+    /// <summary>
+    /// The plan bar's Terracing pill: ascending bars, the label, and a caret pointing down while the panel is open. Lit
+    /// while the plan default is terraced; the last item drawn is the pill, so a caller can register it.
+    /// </summary>
+    internal static bool TerracePill(string id, string label, bool open, bool terraced)
     {
+        var s = Scale;
         var style = ImGui.GetStyle();
-        var caret = ImGui.GetFontSize() * .5f;
-        ImGui.PushStyleVar(ImGuiStyleVar.ButtonTextAlign, new Vector2(0, .5f));
-        var clicked = ImGui.Button($"{label}##{id}", new Vector2(CaretButtonWidth(label), ImGui.GetFrameHeight()));
-        ImGui.PopStyleVar();
-        var min = ImGui.GetItemRectMin();
-        var max = ImGui.GetItemRectMax();
-        var center = new Vector2(max.X - style.FramePadding.X - (caret / 2), (min.Y + max.Y) / 2);
-        var color = ImGui.GetColorU32(ImGuiCol.TextDisabled);
+        var size = new Vector2(TerracePillWidth(label), ImGui.GetFrameHeight());
+        var origin = ImGui.GetCursorScreenPos();
+        var clicked = ImGui.InvisibleButton(id, size);
+        var hovered = ImGui.IsItemHovered();
         var draw = ImGui.GetWindowDrawList();
+        var run = QuartermasterPalette.Run;
+        draw.AddRectFilled(origin, origin + size, terraced ? ImGui.GetColorU32(run with { W = hovered ? .24f : .16f })
+            : StyleColor(hovered ? ImGuiCol.FrameBgHovered : ImGuiCol.FrameBg), style.FrameRounding);
+        if (terraced || open)
+            draw.AddRect(origin, origin + size, ImGui.GetColorU32(run with { W = open || hovered ? .9f : .45f }), style.FrameRounding);
+        var x = origin.X + style.FramePadding.X;
+        var foot = origin.Y + (size.Y / 2) + (5 * s);
+        var bar = terraced ? ImGui.GetColorU32(run) : ImGui.GetColorU32(ImGuiCol.TextDisabled);
+        float[] heights = [3, 5, 7, 10];
+        for (var i = 0; i < heights.Length; i++)
+        {
+            var left = x + (i * 3.5f * s);
+            draw.AddRectFilled(new Vector2(left, foot - (heights[i] * s)), new Vector2(left + (2.5f * s), foot), bar);
+        }
+        x += GlyphWidth + (5 * s);
+        draw.AddText(new Vector2(x, origin.Y + style.FramePadding.Y), ImGui.GetColorU32(terraced ? ImGuiCol.Text : ImGuiCol.TextDisabled), label);
+        var caret = ImGui.GetFontSize() * .5f;
+        var center = new Vector2(origin.X + size.X - style.FramePadding.X - (caret / 2), origin.Y + (size.Y / 2));
+        var color = ImGui.GetColorU32(ImGuiCol.TextDisabled);
         if (open)
             draw.AddTriangleFilled(center + new Vector2(-caret / 2, -caret / 4), center + new Vector2(caret / 2, -caret / 4),
                 center + new Vector2(0, caret / 4), color);
@@ -497,26 +674,86 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
         _ => price.ToString("N0", CultureInfo.InvariantCulture),
     };
 
-    /// <summary>The effective (merged) staircase as text: <c>6× 800k · 7× 818k</c>.</summary>
-    internal static string StaircaseText(IReadOnlyList<PriceTerrace> terraces) =>
-        string.Join(" · ", terraces.Select(t => $"{t.Slots}× {Short(t.Price)}"));
-
-    /// <summary>A mini staircase silhouette: one step per terrace, its width the slot share, its height the price above Floor.</summary>
-    internal static void DrawStaircase(IReadOnlyList<PriceTerrace> terraces, int low, int high, Vector2 size)
+    /// <summary>
+    /// A staircase as one line of text that wraps at <paramref name="width"/>: <c>T1 2× 800k   T2 4× 840k</c> with
+    /// <paramref name="tags"/>, else <c>2× 800k · 4× 840k</c>; counts dim, prices in <paramref name="priceColor"/>.
+    /// </summary>
+    internal static void DrawStepsText(IReadOnlyList<PriceTerrace> terraces, bool tags, float width, Vector4 priceColor)
     {
+        var gap = tags ? 10 * Scale : 0;
+        var used = 0f;
+        for (var i = 0; i < terraces.Count; i++)
+        {
+            var lead = (!tags && i > 0 ? " · " : "") + (tags ? $"T{i + 1} " : "") + $"{terraces[i].Slots}× ";
+            var price = Short(terraces[i].Price);
+            var size = ImGui.CalcTextSize(lead).X + ImGui.CalcTextSize(price).X;
+            if (i > 0)
+            {
+                if (used + gap + size <= width) { ImGui.SameLine(0, gap); used += gap; }
+                else used = 0;
+            }
+            ImGui.TextDisabled(lead);
+            ImGui.SameLine(0, 0);
+            ImGui.TextColored(priceColor, price);
+            used += size;
+        }
+    }
+
+    /// <summary>How many lines <see cref="DrawStepsText"/> takes at <paramref name="width"/>.</summary>
+    internal static int StepsTextLines(IReadOnlyList<PriceTerrace> terraces, bool tags, float width)
+    {
+        var gap = tags ? 10 * Scale : 0;
+        var used = 0f;
+        var lines = terraces.Count > 0 ? 1 : 0;
+        for (var i = 0; i < terraces.Count; i++)
+        {
+            var lead = (!tags && i > 0 ? " · " : "") + (tags ? $"T{i + 1} " : "") + $"{terraces[i].Slots}× ";
+            var size = ImGui.CalcTextSize(lead).X + ImGui.CalcTextSize(Short(terraces[i].Price)).X;
+            if (i > 0)
+            {
+                if (used + gap + size <= width) used += gap;
+                else { used = 0; lines++; }
+            }
+            used += size;
+        }
+        return lines;
+    }
+
+    /// <summary>
+    /// A staircase bar chart in an inset panel: one bar per terrace, its width the slot share, its height rising with the
+    /// price between <paramref name="low"/> and <paramref name="high"/>, and its short price above it when it fits.
+    /// </summary>
+    internal static void DrawStairChart(IReadOnlyList<PriceTerrace> terraces, int low, int high, float width)
+    {
+        var s = Scale;
+        var line = ImGui.GetTextLineHeight();
+        var height = 44 * s + line;
         var origin = ImGui.GetCursorScreenPos();
-        ImGui.Dummy(size);
+        ImGui.Dummy(new Vector2(width, height));
+        var draw = ImGui.GetWindowDrawList();
+        var rounding = ImGui.GetStyle().FrameRounding;
+        draw.AddRectFilled(origin, origin + new Vector2(width, height), InsetBg, rounding);
+        draw.AddRect(origin, origin + new Vector2(width, height), InsetBorder, rounding);
         var total = terraces.Sum(t => t.Slots);
         if (total <= 0) return;
-        var draw = ImGui.GetWindowDrawList();
-        var x = origin.X;
-        foreach (var terrace in terraces)
+        var pad = 6 * s;
+        var foot = origin.Y + height - (4 * s);
+        var room = height - (4 * s) - line - (4 * s);
+        var x = origin.X + pad;
+        var inner = width - (2 * pad);
+        var run = QuartermasterPalette.Run;
+        for (var i = 0; i < terraces.Count; i++)
         {
-            var w = size.X * terrace.Slots / total;
-            var rise = high > low ? (float)(terrace.Price - low) / (high - low) : 0f;
-            var h = size.Y * (.3f + (.7f * rise));
-            draw.AddRectFilled(new Vector2(x, origin.Y + size.Y - h), new Vector2(x + Math.Max(1, w - 1), origin.Y + size.Y),
-                ImGui.GetColorU32(new Vector4(.29f, .62f, .85f, .55f)));
+            var w = inner * terraces[i].Slots / total;
+            var rise = high > low ? (float)(terraces[i].Price - low) / (high - low) : 0f;
+            var h = Math.Max(4 * s, room * (terraces.Count == 1 && high <= low ? .45f : .22f + (.78f * rise)));
+            var top = foot - h;
+            draw.AddRectFilled(new Vector2(x + s, top), new Vector2(x + Math.Max(2 * s, w - s), foot),
+                ImGui.GetColorU32(i == 0 ? run : run with { W = .5f }), 1.5f * s);
+            var label = Short(terraces[i].Price);
+            var size = ImGui.CalcTextSize(label);
+            if (size.X <= w + (4 * s))
+                draw.AddText(new Vector2(x + ((w - size.X) / 2), top - line - (1 * s)), ImGui.GetColorU32(QuartermasterPalette.Info), label);
             x += w;
         }
     }

@@ -1,8 +1,9 @@
 using System.Globalization;
+using System.Numerics;
 using System.Text.Json;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility;
 using Franthropy.Dalamud.AgentBridge;
-using Franthropy.Dalamud.UI.Windows;
 using Franthropy.FFXIV.Filtering;
 using RQ.Domain;
 using RQ.Interop;
@@ -23,7 +24,7 @@ internal sealed class ListingMarketView
     /// </summary>
     internal sealed record Figure(string Text, ListingStateTone Tone, (int, int, decimal) Sort,
         ListingRow Mine, MarketListing[] Competitors, long? Timestamp, string? Reason,
-        string? Note = null, Rung[]? Yours = null, string? Home = null);
+        string? Note = null, Rung[]? Yours = null, string? Home = null, ulong Who = 0);
     private readonly ComplicatedMarketBoardCompetitionClient client;
     private readonly PluginConfiguration config;
     private readonly Action save;
@@ -40,15 +41,17 @@ internal sealed class ListingMarketView
     private long listingsRevision = -1, nextRead, oldest;
     private MarketPair[] pairs = [];
     private IReadOnlyList<ListingRetainerRow>? projected;
-    private ListingRow? popup;
-    private bool openPopup, popupVisible;
+    // The Market cell the Terracing panel shows: a character's item, kept across market refreshes while it is still listed.
+    private (ulong Who, MarketPair Pair)? selected;
+    private Figure? selectedFigure;
+    private int rebuilds;
+    private ItemState? itemState;
+    private ItemPreview? preview;
     private string homeWorld = "";
     private string input = "";
-    private Dictionary<ListingRow, Figure> figures = new(ReferenceEqualityComparer.Instance);
-    // Listed unit prices per (retainer, item), for the popup's reprice count.
+    // Listed unit prices per (retainer, item), for the item card's reprice count.
     private readonly Dictionary<(ulong, MarketPair), List<int>> observed = [];
     private readonly TerraceEditor itemEditor = new("item", planLevel: false);
-    private bool terracingOpen;
     internal AgentBridgeUiReviewRegistry? Registry { get; set; }
     private sealed record Interest(string? Scope, HashSet<uint> Ids);
     private volatile Interest? interest;
@@ -70,9 +73,19 @@ internal sealed class ListingMarketView
         generation++;
         snapshot = null;
         projected = null;
-        popup = null;
-        openPopup = false;
         Interlocked.Exchange(ref dirty, 1);
+    }
+
+    /// <summary>Whether the Market tab's docked Terracing panel is open; remembered in the plugin configuration.</summary>
+    internal bool TerracingOpen
+    {
+        get => config.MarketTerracingOpen;
+        set
+        {
+            if (config.MarketTerracingOpen == value) return;
+            config.MarketTerracingOpen = value;
+            save();
+        }
     }
 
     internal void DrawToolbar(QuartermasterRuntimeSnapshot runtime, IReadOnlyList<ListingRetainerRow> rows)
@@ -138,7 +151,6 @@ internal sealed class ListingMarketView
         }
         if (oldest > 0) { ImGui.SameLine(); ImGui.TextDisabled(Age(oldest) + " ago"); }
         homeWorld = runtime.Owner.HomeWorldName;
-        DrawPopup(runtime);
     }
 
     private static string Age(long stamp)
@@ -151,7 +163,7 @@ internal sealed class ListingMarketView
 
     private void Rebuild(QuartermasterRuntimeSnapshot runtime, IReadOnlyList<ListingRetainerRow> rows)
     {
-        slots.Clear(); summaries.Clear(); aggregate.Clear(); figures.Clear(); observed.Clear();
+        slots.Clear(); summaries.Clear(); aggregate.Clear(); observed.Clear();
         var own = runtime.Retainers.Values.Select(r => r.RetainerName + "@" + r.Owner.HomeWorldName)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         // Every character of the plan is the user's own storefront: its listings are never competitors, under any scope.
@@ -197,7 +209,7 @@ internal sealed class ListingMarketView
                 1 => $"Tied · {tied}", 2 => "Lowest", _ => reason == null ? "…" : "No data" };
             // Competitors wedged between your own terraces are expected, not an undercut: a quiet note beside Lowest.
             var fig = new Figure(label, rank < 2 ? ListingStateTone.Amber : rank == 2 ? ListingStateTone.Green : ListingStateTone.Dim,
-                (rank, -below, -delta), mine, listings, stamp, reason, rank == 2 && inside > 0 ? $"· {inside} inside" : null, yours, home);
+                (rank, -below, -delta), mine, listings, stamp, reason, rank == 2 && inside > 0 ? $"· {inside} inside" : null, yours, home, who);
             verdicts[(who, pair)] = fig;
             return fig;
         }
@@ -231,7 +243,6 @@ internal sealed class ListingMarketView
                     Note = verdict.Competitors.Count(l => l.PricePerUnit > verdict.Yours![0].Price && l.PricePerUnit < price) is > 0 and var inside
                         ? $"· {inside} inside" : null,
                 };
-                figures[mine] = fig;
                 if (fig.Timestamp is > 0 && (oldest == 0 || fig.Timestamp < oldest)) oldest = fig.Timestamp.Value;
                 if (previous != key) slots.Add(slot, fig);
                 previous = key;
@@ -250,6 +261,10 @@ internal sealed class ListingMarketView
             }
             summaries[row.RetainerId] = worst;
         }
+        rebuilds++;
+        // The selection follows the rebuilt figures and clears once its item is no longer listed on that character.
+        selectedFigure = selected is { } pick && verdicts.TryGetValue(pick, out var current) ? current : null;
+        if (selectedFigure is null) selected = null;
     }
 
     internal Figure? Summary(ListingRetainerRow r) => summaries.GetValueOrDefault(r.RetainerId);
@@ -271,21 +286,21 @@ internal sealed class ListingMarketView
         void Open()
         {
             expand?.Invoke();
-            if (f.Mine.UnitPrice.IsKnown) { popup = f.Mine; input = ""; openPopup = true; }
+            Select(f);
         }
         if (ImGui.IsItemClicked()) Open();
         if (bridgeId is not null && f.Mine.UnitPrice.IsKnown)
-            Registry?.RegisterLastItem(bridgeId, $"Open the Market ladder and terracing for {f.Mine.ItemName}",
-                AgentBridgeUiControlKind.Reveal, true, false, f.Note is null ? f.Text : $"{f.Text} {f.Note}", Open);
+            Registry?.RegisterLastItem(bridgeId, $"Select {f.Mine.ItemName} in the Terracing panel (opens it)",
+                AgentBridgeUiControlKind.Reveal, true, IsSelected(f), f.Note is null ? f.Text : $"{f.Text} {f.Note}", Open);
         if (ImGui.IsItemHovered())
         {
             if (f.Reason != null) ImGui.SetTooltip(f.Reason);
-            else if (!popupVisible && f.Mine.UnitPrice.IsKnown)
+            else if (f.Mine.UnitPrice.IsKnown)
             {
                 // The game theme's translucent popup background lets the panes behind bleed through the ladder.
                 ImGui.SetNextWindowBgAlpha(1f);
                 ImGui.BeginTooltip();
-                DrawLadder(f, f.Mine);
+                DrawLadder(f, f.Mine, 0);
                 ImGui.EndTooltip();
             }
         }
@@ -294,20 +309,39 @@ internal sealed class ListingMarketView
     }
 
     /// <summary>
-    /// Shared by the hover tooltip and the click popup: competitors in price order with every one of your terraces on that
-    /// character interleaved (blue), a competitor at one of your prices above it; up to eleven at or under your Floor,
-    /// up to eleven inside your span, and up to two above your top terrace.
+    /// Shared by the hover tooltip and the Terracing panel's item card: competitors in price order with every one of your
+    /// terraces on that character interleaved (blue), a competitor at one of your prices above it; up to eleven at or under
+    /// your Floor, up to eleven inside your span, and up to two above your top terrace. With a <paramref name="width"/> it
+    /// is the card's ladder: no title line, your rows on a subtle fill with their terrace as a chip.
     /// </summary>
-    private void DrawLadder(Figure f, ListingRow mine)
+    private void DrawLadder(Figure f, ListingRow mine, float width)
     {
         var pair = Pair(mine);
-        var age = f.Timestamp is > 0 ? " · " + Age(f.Timestamp.Value) + " ago" : "";
-        ImGui.TextDisabled($"{mine.ItemName} {(pair.Hq ? "HQ" : "NQ")} · {snapshot?.Label}{age}");
+        var card = width > 0;
+        if (!card)
+        {
+            var age = f.Timestamp is > 0 ? " · " + Age(f.Timestamp.Value) + " ago" : "";
+            ImGui.TextDisabled($"{mine.ItemName} {(pair.Hq ? "HQ" : "NQ")} · {snapshot?.Label}{age}");
+        }
         var world = snapshot?.Scopes.FirstOrDefault(s => s.Key == snapshot.Key)?.Kind != "world";
-        if (!ImGui.BeginTable("ladder", world ? 4 : 3)) return;
+        if (!ImGui.BeginTable("ladder", world ? 4 : 3, card ? ImGuiTableFlags.SizingFixedFit : ImGuiTableFlags.None,
+                card ? new Vector2(width, 0) : Vector2.Zero)) return;
+        if (card)
+        {
+            ImGui.TableSetupColumn("price", ImGuiTableColumnFlags.WidthFixed);
+            ImGui.TableSetupColumn("qty", ImGuiTableColumnFlags.WidthFixed);
+            if (world) ImGui.TableSetupColumn("world", ImGuiTableColumnFlags.WidthFixed);
+            ImGui.TableSetupColumn("who", ImGuiTableColumnFlags.WidthStretch);
+        }
+        void Price(string price)
+        {
+            ImGui.TableNextColumn();
+            if (card) ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, ImGui.GetContentRegionAvail().X - ImGui.CalcTextSize(price).X));
+            ImGui.TextUnformatted(price);
+        }
         void Row(string price, string qty, string where, string who)
         {
-            ImGui.TableNextRow(); ImGui.TableNextColumn(); ImGui.TextUnformatted(price);
+            ImGui.TableNextRow(); Price(price);
             ImGui.TableNextColumn(); ImGui.TextUnformatted(qty);
             if (world) { ImGui.TableNextColumn(); ImGui.TextUnformatted(where); }
             ImGui.TableNextColumn(); ImGui.TextUnformatted(who);
@@ -337,7 +371,14 @@ internal sealed class ListingMarketView
             }
             ImGui.PushStyleColor(ImGuiCol.Text, QuartermasterPalette.Info);
             // A flat item keeps today's per-listing quantity; a terrace shows the units it holds.
-            Row($"{yours[t].Price:N0}", $"×{(terraced ? yours[t].Units : mine.Quantity)}", home, terraced ? $"yours · T{t + 1}" : "yours");
+            var qty = $"×{(terraced ? yours[t].Units : mine.Quantity)}";
+            if (!card) Row($"{yours[t].Price:N0}", qty, home, terraced ? $"yours · T{t + 1}" : "yours");
+            else
+            {
+                Row($"{yours[t].Price:N0}", qty, home, "yours");
+                ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(QuartermasterPalette.Run with { W = .11f }));
+                if (terraced) Chip($"T{t + 1}");
+            }
             ImGui.PopStyleColor();
         }
         foreach (var l in f.Competitors.Where(l => l.PricePerUnit > top).Take(terraced ? 2 : Math.Min(2, 11 - below.Length)))
@@ -345,53 +386,125 @@ internal sealed class ListingMarketView
         ImGui.EndTable();
     }
 
-    private void DrawPopup(QuartermasterRuntimeSnapshot runtime)
+    /// <summary>A small filled tag after the last item, such as a terrace number.</summary>
+    private static void Chip(string label)
     {
-        if (openPopup) { ImGui.OpenPopup("RQMarketLadder"); openPopup = false; }
-        var open = DalamudOwnedPopup.BeginOpaquePopup("RQMarketLadder");
-        popupVisible = open;
-        if (!open) return;
-        try
+        var s = ImGuiHelpers.GlobalScale;
+        ImGui.SameLine(0, 4 * s);
+        var origin = ImGui.GetCursorScreenPos();
+        var size = ImGui.CalcTextSize(label);
+        var pad = 3 * s;
+        ImGui.Dummy(new Vector2(size.X + (2 * pad), size.Y));
+        var draw = ImGui.GetWindowDrawList();
+        draw.AddRectFilled(origin, origin + new Vector2(size.X + (2 * pad), size.Y), ImGui.GetColorU32(QuartermasterPalette.Run with { W = .22f }), 2 * s);
+        draw.AddText(origin + new Vector2(pad, 0), ImGui.GetColorU32(QuartermasterPalette.Info), label);
+    }
+
+    private bool IsSelected(Figure f) => selected == (f.Who, Pair(f.Mine));
+
+    /// <summary>Selects a Market cell's item for the Terracing panel and opens the panel.</summary>
+    private void Select(Figure f)
+    {
+        if (!f.Mine.UnitPrice.IsKnown) return;
+        var key = (f.Who, Pair(f.Mine));
+        if (selected != key) input = "";
+        selected = key;
+        selectedFigure = f;
+        TerracingOpen = true;
+    }
+
+    /// <summary>The draft-derived facts of the selected item, recomputed only when the draft changes.</summary>
+    private sealed record ItemState(ListingPlanDraft Draft, int Version, uint ItemId, ItemQualityPolicy Quality, int Count, int Current,
+        IReadOnlyList<(OwnerScope Character, TerraceCharacterSurface Surface)> Surfaces, int Largest, bool LayoutApplies,
+        bool Diverges, ListingItemTerraceOverride? Override, PriceTerraceSpec? Effective, bool PlanTerraced);
+
+    /// <summary>The selected item's preview at one Floor: each character's staircase, and what Set would change.</summary>
+    private sealed record ItemPreview(ItemState State, int Rebuilds, int Floor,
+        TerraceResolution Resolution, (string Name, PriceTerrace[] Steps)[] Characters, int High, int Reprice, int Listed, int Total);
+
+    private ItemState State(uint itemId, ItemQualityPolicy quality)
+    {
+        var draft = session.Draft!;
+        if (itemState is { } known && ReferenceEquals(known.Draft, draft) && known.Version == session.Version &&
+            known.ItemId == itemId && known.Quality == quality) return known;
+        var surfaces = session.TerraceSurfaces(itemId, quality);
+        return itemState = new ItemState(draft, session.Version, itemId, quality,
+            draft.Assignments.Where(a => a.ItemId == itemId && a.Quality == quality).Sum(a => a.ListingCount),
+            ListingPlanCatalog.ItemFloor(draft.Assignments, itemId, quality),
+            surfaces, surfaces.Count == 0 ? 0 : surfaces.Max(s => s.Surface.Slots),
+            surfaces.Any(s => s.Surface.Retainers.Count(r => r.Slots > 0) > 1),
+            session.TerraceDiverges(itemId, quality), session.ItemTerrace(itemId, quality),
+            session.EffectiveTerrace(itemId, quality), draft.DefaultTerrace is { IsFlat: false });
+    }
+
+    private ItemPreview Preview(ItemState state, MarketPair pair, int floor)
+    {
+        if (preview is { } known && ReferenceEquals(known.State, state) && known.Rebuilds == rebuilds && known.Floor == floor) return known;
+        var surfaces = state.Surfaces;
+        var resolution = PriceTerracePlanner.Resolve(floor, state.Effective, state.Largest);
+        var prices = PriceTerracePlanner.Materialize(floor, state.Effective, surfaces.Select(s => s.Surface).ToArray());
+        var characters = new List<(string, PriceTerrace[])>(surfaces.Count);
+        for (var c = 0; c < surfaces.Count; c++)
         {
-            if (popup == null || session.Draft is null || !figures.TryGetValue(popup, out var f)) { ImGui.CloseCurrentPopup(); return; }
-            DrawLadder(f, popup);
-            DrawTerracing(popup);
+            var steps = prices[c].SelectMany(r => r).GroupBy(p => p).OrderBy(g => g.Key)
+                .Select(g => new PriceTerrace(g.Key, g.Count())).ToArray();
+            if (steps.Length > 0) characters.Add((surfaces[c].Character.CharacterName, steps));
         }
-        finally { ImGui.EndPopup(); }
+        var high = prices.SelectMany(c => c).SelectMany(r => r).DefaultIfEmpty(floor).Max();
+        // What Set would change against what is listed now: per retainer, listed slots whose price is not among its targets.
+        int reprice = 0, listed = 0;
+        for (var c = 0; c < surfaces.Count; c++)
+            for (var r = 0; r < surfaces[c].Surface.Retainers.Count; r++)
+            {
+                var listedPrices = observed.GetValueOrDefault((surfaces[c].Surface.Retainers[r].RetainerId, pair)) ?? [];
+                var target = prices[c][r].GroupBy(p => p).ToDictionary(g => g.Key, g => g.Count());
+                var matches = listedPrices.GroupBy(p => p).Sum(g => Math.Min(g.Count(), target.GetValueOrDefault(g.Key)));
+                listed += listedPrices.Count;
+                reprice += Math.Min(listedPrices.Count, prices[c][r].Length) - matches;
+            }
+        return preview = new ItemPreview(state, rebuilds, floor, resolution, [.. characters], high,
+            reprice, listed, surfaces.Sum(s => s.Surface.Slots));
     }
 
     /// <summary>
-    /// The popup footer: the item's Floor (or its single price when Flat) with Set, and the terracing profile pill that
-    /// opens Plan default / Custom / Flat, the Custom fields and curve, the per-character preview and the reprice count.
+    /// The Terracing panel's item card body: the selected item's header and ladder, its Floor with Set, the Profile choice,
+    /// the Custom fields and curve, each character's staircase, and what Set would change. Empty without a selection.
     /// </summary>
-    private void DrawTerracing(ListingRow listed)
+    internal void DrawSelectedItem(float width)
     {
-        var draft = session.Draft!;
+        if (selectedFigure is not { } f || session.Draft is null)
+        {
+            ImGui.TextDisabled("Select a Market cell");
+            return;
+        }
+        var s = ImGuiHelpers.GlobalScale;
+        var listed = f.Mine;
         var pair = Pair(listed);
+        var age = f.Timestamp is > 0 ? Age(f.Timestamp.Value) + " ago" : null;
+        TerraceEditor.CardHeader($"{listed.ItemName} {(pair.Hq ? "HQ" : "NQ")}",
+            string.Join(" · ", new[] { snapshot?.Label, age }.Where(p => !string.IsNullOrEmpty(p))), width);
+        ImGui.Dummy(new Vector2(0, 2 * s));
+        DrawLadder(f, listed, width);
+
         var itemId = pair.ItemId;
         var quality = ListingRetainerProjection.Quality(listed);
-        var count = draft.Assignments.Where(a => a.ItemId == itemId && a.Quality == quality).Sum(a => a.ListingCount);
-        var surfaces = session.TerraceSurfaces(itemId, quality);
-        var largest = surfaces.Count == 0 ? 0 : surfaces.Max(s => s.Surface.Slots);
-        var current = ListingPlanCatalog.ItemFloor(draft.Assignments, itemId, quality);
+        var state = State(itemId, quality);
         var typed = ListingPlanInput.Commit(input, ListingPlanInput.MaxUnitPrice);
         // Previews follow what is typed; an empty input means the item's current Floor.
-        var floor = typed > 0 ? typed : current > 0 ? current : (int)Math.Clamp(listed.UnitPrice.Value, 1, ListingPlanInput.MaxUnitPrice);
-        var effective = session.EffectiveTerrace(itemId, quality);
-        var resolution = PriceTerracePlanner.Resolve(floor, effective, largest);
-        var terraced = !resolution.IsFlat;
-        ImGui.Separator();
+        var floor = typed > 0 ? typed : state.Current > 0 ? state.Current : (int)Math.Clamp(listed.UnitPrice.Value, 1, ListingPlanInput.MaxUnitPrice);
+        var terraced = !PriceTerracePlanner.Resolve(floor, state.Effective, state.Largest).IsFlat;
+        Divider(width);
         // An item the plan holds no slots of has no price to set, only its terracing profile to choose ahead of time.
-        if (count > 0)
+        if (state.Count > 0)
         {
-            ImGui.TextDisabled(terraced ? $"Floor ({count} slots)" : $"All {count} slots");
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextDisabled(terraced ? $"Floor ({state.Count} slots)" : $"All {state.Count} slots");
             ImGui.SameLine();
-            ImGui.BeginDisabled(count == 0);
-            ImGui.SetNextItemWidth(84);
-            var enter = ImGui.InputTextWithHint("##all-slots-price", current > 0 ? current.ToString("N0") : string.Empty, ref input, 16,
+            ImGui.SetNextItemWidth(96 * s);
+            var enter = ImGui.InputTextWithHint("##all-slots-price", state.Current > 0 ? state.Current.ToString("N0") : string.Empty, ref input, 16,
                 ImGuiInputTextFlags.EnterReturnsTrue);
             Registry?.RegisterLastAction("quartermaster.listings.market.floor", "Floor price to Set for this item (gil); empty uses the current Floor",
-                AgentBridgeUiControlKind.Input, count > 0, false, input,
+                AgentBridgeUiControlKind.Input, true, false, input,
                 new AgentBridgeActionArgumentSchema([new("price", AgentBridgeActionArgumentKind.Integer, Required: false, Minimum: 1, Maximum: ListingPlanInput.MaxUnitPrice)]),
                 arguments =>
                 {
@@ -401,37 +514,31 @@ internal sealed class ListingMarketView
                     return AgentBridgeUiActionResult.Ok(value == 0 ? "Floor input cleared." : $"Floor input is {value:N0}.");
                 });
             ImGui.SameLine();
-            var set = ImGui.SmallButton("Set");
+            var set = UiLayout.PrimaryButton("Set##item-floor-set");
             int Apply()
             {
                 var value = ListingPlanInput.Commit(input, ListingPlanInput.MaxUnitPrice) is > 0 and var v ? v
                     : ListingPlanCatalog.ItemFloor(session.Draft?.Assignments ?? [], itemId, quality);
                 // Every character's slots of the item move together: the Floor and, when terraced, the staircase above it.
-                return value > 0 ? session.SetItemFloorWithTerrace(itemId, quality, value) : -1;
+                var changed = value > 0 ? session.SetItemFloorWithTerrace(itemId, quality, value) : -1;
+                if (changed >= 0) input = string.Empty;
+                return changed;
             }
             Registry?.RegisterLastAction("quartermaster.listings.market.set", "Set the item's Floor and write its terraced prices into the plan",
-                AgentBridgeUiControlKind.Button, count > 0, false, floor.ToString("N0"), null,
+                AgentBridgeUiControlKind.Button, true, false, floor.ToString("N0"), null,
                 _ => Apply() is >= 0 and var changed ? AgentBridgeUiActionResult.Ok($"{changed} slot prices changed.")
                     : AgentBridgeUiActionResult.Fail("No Floor to set."));
-            ImGui.EndDisabled();
-            if ((enter || set) && count > 0 && Apply() >= 0)
+            if (enter || set)
             {
-                ImGui.CloseCurrentPopup();
-                return;
+                Apply();
+                state = State(itemId, quality);
+                floor = state.Current > 0 ? state.Current : floor;
             }
-
-            ImGui.SameLine();
         }
-        var label = session.TerraceDiverges(itemId, quality) ? "Custom slots" : TerraceEditor.Summary(effective, floor, largest);
-        if (TerraceEditor.CaretButton("terrace-pill", label, terracingOpen)) terracingOpen = !terracingOpen;
-        Registry?.RegisterLastItem("quartermaster.listings.market.terracing", "Show or hide this item's terracing",
-            AgentBridgeUiControlKind.Reveal, true, terracingOpen, label, () => terracingOpen = !terracingOpen);
-        if (!terracingOpen) return;
 
-        var planTerraced = draft.DefaultTerrace is { IsFlat: false };
-        var over = session.ItemTerrace(itemId, quality);
-        string[] options = planTerraced ? ["Plan default", "Custom", "Flat"] : ["Flat", "Custom"];
-        var choice = over?.Spec is not null ? "Custom" : over?.ForceFlat == true || !planTerraced ? "Flat" : "Plan default";
+        string[] options = state.PlanTerraced ? ["Plan default", "Custom", "Flat"] : ["Flat", "Custom"];
+        var over = state.Override;
+        var choice = over?.Spec is not null ? "Custom" : over?.ForceFlat == true || !state.PlanTerraced ? "Flat" : "Plan default";
         void Choose(string option)
         {
             switch (option)
@@ -449,6 +556,8 @@ internal sealed class ListingMarketView
                     break;
             }
         }
+        ImGui.Dummy(new Vector2(0, 2 * s));
+        TerraceEditor.RowLabel(state.Diverges ? "Profile · custom slots" : "Profile", width, TerraceEditor.SegmentWidth(options));
         if (TerraceEditor.Segment("terrace-profile", options, Array.IndexOf(options, choice)) is { } chosen) Choose(options[chosen]);
         Registry?.RegisterLastAction("quartermaster.listings.market.terrace-profile", "How this item terraces",
             AgentBridgeUiControlKind.Select, true, false, string.Join(" | ", options.Select(o => o == choice ? $"[{o}]" : o)),
@@ -462,48 +571,38 @@ internal sealed class ListingMarketView
                 return AgentBridgeUiActionResult.Ok($"{option} chosen; Set writes it into the plan.");
             });
 
-        if (session.ItemTerrace(itemId, quality)?.Spec is { } custom)
+        state = State(itemId, quality);
+        if (state.Override?.Spec is { } custom)
         {
-            itemEditor.Sync((itemId, quality), custom, spec => session.SetItemTerraceOverride(itemId, quality, spec), floor, largest);
-            itemEditor.DrawFields(Registry);
+            itemEditor.Sync((itemId, quality), custom, spec => session.SetItemTerraceOverride(itemId, quality, spec), floor, state.Largest);
+            ImGui.Dummy(new Vector2(0, 2 * s));
+            itemEditor.DrawFields(Registry, width);
             var n = itemEditor.Resolution.Terraces;
-            itemEditor.DrawShape(n, largest, 300, Registry);
-            if (n > 1)
-                itemEditor.DrawRoundingAndLayout(surfaces.Any(s => s.Surface.Retainers.Count(r => r.Slots > 0) > 1), Registry);
-            effective = session.EffectiveTerrace(itemId, quality);
-            resolution = PriceTerracePlanner.Resolve(floor, effective, largest);
+            itemEditor.DrawShape(n, state.Largest, width, Registry);
+            if (n > 1) itemEditor.DrawRoundingAndLayout(state.LayoutApplies, width, Registry);
+            state = State(itemId, quality);
         }
-        if (surfaces.Count == 0) return;
-        var prices = PriceTerracePlanner.Materialize(floor, effective, surfaces.Select(s => s.Surface).ToArray());
-        if (!resolution.IsFlat)
-        {
-            var high = prices.SelectMany(c => c).SelectMany(r => r).DefaultIfEmpty(floor).Max();
-            for (var c = 0; c < surfaces.Count; c++)
+        if (state.Surfaces.Count == 0) return;
+        var view = Preview(state, pair, floor);
+        if (!view.Resolution.IsFlat)
+            foreach (var (name, steps) in view.Characters)
             {
-                var steps = prices[c].SelectMany(r => r).GroupBy(p => p).OrderBy(g => g.Key)
-                    .Select(g => new PriceTerrace(g.Key, g.Count())).ToArray();
-                if (steps.Length == 0) continue;
-                TerraceEditor.DrawStaircase(steps, floor, high, new System.Numerics.Vector2(56, ImGui.GetTextLineHeight()));
-                ImGui.SameLine();
-                if (surfaces.Count > 1) { ImGui.TextDisabled(surfaces[c].Character.CharacterName); ImGui.SameLine(); }
-                ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + 320);
-                ImGui.TextUnformatted(TerraceEditor.StaircaseText(steps));
-                ImGui.PopTextWrapPos();
+                ImGui.Dummy(new Vector2(0, 2 * s));
+                if (view.Characters.Length > 1) ImGui.TextDisabled(name);
+                TerraceEditor.DrawStairChart(steps, floor, view.High, width);
+                TerraceEditor.DrawStepsText(steps, true, width, ImGui.GetStyle().Colors[(int)ImGuiCol.Text]);
             }
-        }
-        // What Set would change against what is listed now: per retainer, listed slots whose price is not among its targets.
-        int reprice = 0, listedSlots = 0;
-        for (var c = 0; c < surfaces.Count; c++)
-            for (var r = 0; r < surfaces[c].Surface.Retainers.Count; r++)
-            {
-                var listedPrices = observed.GetValueOrDefault((surfaces[c].Surface.Retainers[r].RetainerId, pair)) ?? [];
-                var target = prices[c][r].GroupBy(p => p).ToDictionary(g => g.Key, g => g.Count());
-                var matches = listedPrices.GroupBy(p => p).Sum(g => Math.Min(g.Count(), target.GetValueOrDefault(g.Key)));
-                listedSlots += listedPrices.Count;
-                reprice += Math.Min(listedPrices.Count, prices[c][r].Length) - matches;
-            }
-        if (listedSlots == 0) return;
-        if (reprice == 0) ImGui.TextColored(QuartermasterPalette.Green, $"Matches all {listedSlots} listed slots");
-        else ImGui.TextColored(QuartermasterPalette.Info, $"Reprices {reprice} of {surfaces.Sum(s => s.Surface.Slots)} slots");
+        if (view.Listed == 0) return;
+        if (view.Reprice == 0) ImGui.TextColored(QuartermasterPalette.Green, $"Matches all {view.Listed} listed slots");
+        else ImGui.TextColored(QuartermasterPalette.Info, $"Reprices {view.Reprice} of {view.Total} slots");
+    }
+
+    /// <summary>A thin rule across a card's inner width.</summary>
+    internal static void Divider(float width)
+    {
+        var s = ImGuiHelpers.GlobalScale;
+        var origin = ImGui.GetCursorScreenPos();
+        ImGui.Dummy(new Vector2(width, 7 * s));
+        ImGui.GetWindowDrawList().AddLine(origin + new Vector2(0, 3 * s), origin + new Vector2(width, 3 * s), TerraceEditor.InsetBorder);
     }
 }

@@ -89,7 +89,16 @@ internal sealed class ListingWorkspace
         set { market = value; if (value is not null) value.Registry = registry; }
     }
     private readonly TerraceEditor planTerraceEditor = new("plan", planLevel: true);
-    private bool openPlanTerracing;
+    // The Terracing panel's content height last frame (it fits its content up to a cap), and the plan card's derived facts.
+    private float terracePanelContent;
+    private PlanTerraceFacts? planTerraceFacts;
+    private sealed record PlanTerraceFacts(ListingPlanDraft Draft, int Version, IReadOnlyList<(string Name, int Floor, int Slots)> Samples,
+        int Inheriting, bool ApplyChanges, bool LayoutApplies);
+    private bool TerracingOpen
+    {
+        get => Market?.TerracingOpen ?? false;
+        set { if (Market is { } view) view.TerracingOpen = value; }
+    }
     private readonly CourierSession? courier;
     // Other characters opened on a plan before any slot lists there, by plan; a character with planned slots always shows.
     private readonly Dictionary<Guid, List<OwnerScope>> openedCharacters = [];
@@ -313,45 +322,18 @@ internal sealed class ListingWorkspace
 
         if (ImGui.BeginChild("RQMarketRetainers", new Vector2(listWidth, height), false))
         {
-            if (all.Count == 0) ImGui.TextDisabled("No retainers observed yet.");
-            else if (visible.Length == 0) ImGui.TextDisabled($"No retainers match \"{search}\".");
-            var spanRight = ImGui.GetCursorScreenPos().X + ImGui.GetContentRegionAvail().X;
-            var clipMin = ImGui.GetWindowDrawList().GetClipRectMin();
-            var clipMax = ImGui.GetWindowDrawList().GetClipRectMax();
-            if (visible.Length > 0 && retainerTable.Begin("RQMarketRetainerTable",
-                DalamudTableLayout.FitContent(DalamudTableLayout.DefaultFlags)))
+            var panelHeight = TerracingOpen ? TerracePanelHeight(height) : 0;
+            if (ImGui.BeginChild("RQMarketRetainerList", new Vector2(0, panelHeight > 0 ? -(panelHeight + ImGui.GetStyle().ItemSpacing.Y) : 0), false))
+                DrawRetainerList(runtime, all, visible, search);
+            ImGui.EndChild();
+            if (panelHeight > 0)
             {
-                try
+                if (ImGui.BeginChild("RQMarketTerracing", new Vector2(0, panelHeight), false))
                 {
-                    var sections = Sections(runtime, session.Draft!, DistinctRetainers(retainerTable.Apply(visible, ImGui.TableGetSortSpecs())));
-                    // Character headers only once two or more characters are on screen; a single character stays a plain list.
-                    var grouped = sections.Count > 1;
-                    plainRetainerNames = grouped || characterFilter is not null;
-                    openFirstRegistered = false;
-                    runSelectedRegistered = false;
-                    tableRuntime = runtime;
-                    foreach (var section in sections)
-                    {
-                        var key = CharacterKey(section.Character);
-                        if (grouped)
-                        {
-                            DrawCharacterHeader(runtime, section, spanRight, clipMin, clipMax);
-                            if (collapsedCharacters.Contains(key)) continue;
-                        }
-                        var rows = unusedShown.Contains(key) ? section.Used.Concat(section.Unused).ToArray() : section.Used;
-                        for (var index = 0; index < rows.Count; index++)
-                        {
-                            var row = rows[index];
-                            retainerTable.DrawSaneRow(rows, index, $"retainer:{row.RetainerId}");
-                            if (!workbench.IsListingExpanded(row.RetainerId)) continue;
-                            if (row.RetainerId == workbench.SelectedListingRetainerId && workbench.ScrollToListingRetainer)
-                            { ImGui.SetScrollHereY(.1f); workbench.ScrollToListingRetainer = false; }
-                            retainerTable.DrawDetailRow($"retainer:{row.RetainerId}", () => DrawDetail(runtime, row));
-                        }
-                        if (section.Unused.Count > 0) DrawUnusedToggle(section);
-                    }
+                    DrawTerracingPanel(session.Draft!);
+                    terracePanelContent = ImGui.GetCursorPosY() - ImGui.GetStyle().ItemSpacing.Y;
                 }
-                finally { retainerTable.End(); }
+                ImGui.EndChild();
             }
         }
         ImGui.EndChild();
@@ -374,6 +356,65 @@ internal sealed class ListingWorkspace
     }
 
     /// <summary>
+    /// The docked Terracing panel's height under the retainer table: its content's (as last drawn), capped at about 45% of
+    /// the left pane, never squeezing the table below about six rows; scrolls beyond that.
+    /// </summary>
+    private float TerracePanelHeight(float pane)
+    {
+        var spacing = ImGui.GetStyle().ItemSpacing.Y;
+        var cap = Math.Min(pane * .45f, pane - (ImGui.GetFrameHeightWithSpacing() * 7) - spacing);
+        cap = Math.Max(cap, Math.Min(pane * .45f, ImGui.GetFrameHeightWithSpacing() * 3));
+        var wanted = terracePanelContent > 0 ? terracePanelContent : cap;
+        return Math.Max(1, MathF.Floor(Math.Min(wanted, cap)));
+    }
+
+    /// <summary>The retainer table, grouped per character, with its detail rows.</summary>
+    private void DrawRetainerList(QuartermasterRuntimeSnapshot runtime, IReadOnlyList<ListingRetainerRow> all,
+        ListingRetainerRow[] visible, string search)
+    {
+        if (all.Count == 0) ImGui.TextDisabled("No retainers observed yet.");
+        else if (visible.Length == 0) ImGui.TextDisabled($"No retainers match \"{search}\".");
+        var spanRight = ImGui.GetCursorScreenPos().X + ImGui.GetContentRegionAvail().X;
+        var clipMin = ImGui.GetWindowDrawList().GetClipRectMin();
+        var clipMax = ImGui.GetWindowDrawList().GetClipRectMax();
+        if (visible.Length > 0 && retainerTable.Begin("RQMarketRetainerTable",
+            DalamudTableLayout.FitContent(DalamudTableLayout.DefaultFlags)))
+        {
+            try
+            {
+                var sections = Sections(runtime, session.Draft!, DistinctRetainers(retainerTable.Apply(visible, ImGui.TableGetSortSpecs())));
+                // Character headers only once two or more characters are on screen; a single character stays a plain list.
+                var grouped = sections.Count > 1;
+                plainRetainerNames = grouped || characterFilter is not null;
+                openFirstRegistered = false;
+                runSelectedRegistered = false;
+                tableRuntime = runtime;
+                foreach (var section in sections)
+                {
+                    var key = CharacterKey(section.Character);
+                    if (grouped)
+                    {
+                        DrawCharacterHeader(runtime, section, spanRight, clipMin, clipMax);
+                        if (collapsedCharacters.Contains(key)) continue;
+                    }
+                    var rows = unusedShown.Contains(key) ? section.Used.Concat(section.Unused).ToArray() : section.Used;
+                    for (var index = 0; index < rows.Count; index++)
+                    {
+                        var row = rows[index];
+                        retainerTable.DrawSaneRow(rows, index, $"retainer:{row.RetainerId}");
+                        if (!workbench.IsListingExpanded(row.RetainerId)) continue;
+                        if (row.RetainerId == workbench.SelectedListingRetainerId && workbench.ScrollToListingRetainer)
+                        { ImGui.SetScrollHereY(.1f); workbench.ScrollToListingRetainer = false; }
+                        retainerTable.DrawDetailRow($"retainer:{row.RetainerId}", () => DrawDetail(runtime, row));
+                    }
+                    if (section.Unused.Count > 0) DrawUnusedToggle(section);
+                }
+            }
+            finally { retainerTable.End(); }
+        }
+    }
+
+    /// <summary>
     /// The active Listing Plan's selector (or its inline rename), the plan menu, and, on an account with other
     /// characters, the character strip: a filter pill per participating character and + Character.
     /// </summary>
@@ -382,12 +423,12 @@ internal sealed class ListingWorkspace
         const string menuLabel = "…##RQListingPlanMenu";
         var spacing = ImGui.GetStyle().ItemSpacing.X;
         var strip = ListableCharacters(runtime).Count > 0 || SupplyCharacters(runtime).Count > 0;
-        var samples = TerraceSamples(draft);
+        var samples = PlanFacts(draft).Samples;
         var terracing = "Terracing: " + (samples.Count > 0
             ? TerraceEditor.Summary(draft.DefaultTerrace, samples[0].Floor, samples[0].Slots)
             : TerraceEditor.Summary(draft.DefaultTerrace, 0, 0));
         var avail = ImGui.GetContentRegionAvail().X - DalamudUiLayout.ButtonWidth(menuLabel) - spacing
-            - TerraceEditor.CaretButtonWidth(terracing) - spacing;
+            - TerraceEditor.TerracePillWidth(terracing) - spacing;
         var width = strip ? Math.Clamp(avail * .3f, 120f, 240f) : Math.Max(120f, avail);
         if (renamingPlanId == draft.PlanId)
             DrawPlanRename(runtime, width);
@@ -398,6 +439,16 @@ internal sealed class ListingWorkspace
         if (strip) DrawCharacterStrip(runtime, draft);
         else characterFilter = null;
         DrawPlanTerracing(draft, terracing, samples);
+    }
+
+    /// <summary>The plan card's derived facts, recomputed only when the draft changes.</summary>
+    private PlanTerraceFacts PlanFacts(ListingPlanDraft draft)
+    {
+        if (planTerraceFacts is { } known && ReferenceEquals(known.Draft, draft) && known.Version == session.Version) return known;
+        var inheriting = session.InheritingItems();
+        // Apply shows only when it would change a price: an inheriting item whose slots differ from the default at its Floor.
+        return planTerraceFacts = new PlanTerraceFacts(draft, session.Version, TerraceSamples(draft), inheriting.Count,
+            inheriting.Any(key => session.TerraceDiverges(key.ItemId, key.Quality)), LayoutApplies(draft));
     }
 
     /// <summary>
@@ -421,65 +472,118 @@ internal sealed class ListingWorkspace
             .Any(g => g.Select(a => a.RetainerId).Distinct().Skip(1).Any());
 
     /// <summary>
-    /// The right-aligned Terracing pill and its Plan Default popover: the plan-wide Terraces / Rise / Ceiling (+% only),
-    /// Shape, Rounding and Layout, sample staircases, Set flat, and Apply to inheriting items. Editing the default alone
-    /// never touches a price; Apply (or an item's Set) writes them.
+    /// The right-aligned Terracing pill: the plan default's summary, toggling the docked Terracing panel under the
+    /// retainer table.
     /// </summary>
     private void DrawPlanTerracing(ListingPlanDraft draft, string label, IReadOnlyList<(string Name, int Floor, int Slots)> samples)
     {
-        DalamudUiLayout.SameLineRight(TerraceEditor.CaretButtonWidth(label));
-        var open = ImGui.IsPopupOpen("RQPlanTerracing");
-        if (TerraceEditor.CaretButton("RQPlanTerracingPill", label, open)) openPlanTerracing = true;
-        registry.RegisterLastItem("quartermaster.listings.plan.terracing", "Open the plan's default terracing",
-            AgentBridgeUiControlKind.Reveal, true, open, label, () => openPlanTerracing = true);
-        var below = new Vector2(ImGui.GetItemRectMax().X, ImGui.GetItemRectMax().Y + 2);
-        if (openPlanTerracing) { ImGui.OpenPopup("RQPlanTerracing"); openPlanTerracing = false; }
-        // Hangs under the pill, right edges aligned, so the pill stays readable while its popover is open.
-        if (ImGui.IsPopupOpen("RQPlanTerracing")) ImGui.SetNextWindowPos(below, ImGuiCond.Always, new Vector2(1, 0));
-        if (!DalamudOwnedPopup.BeginOpaquePopup("RQPlanTerracing")) return;
-        try
+        DalamudUiLayout.SameLineRight(TerraceEditor.TerracePillWidth(label));
+        var open = TerracingOpen;
+        var terraced = samples.Count > 0
+            ? !PriceTerracePlanner.Resolve(samples[0].Floor, draft.DefaultTerrace, samples[0].Slots).IsFlat
+            : draft.DefaultTerrace is { IsFlat: false };
+        if (TerraceEditor.TerracePill("##RQPlanTerracingPill", label, open, terraced)) TerracingOpen = !open;
+        registry.RegisterLastItem("quartermaster.listings.plan.terracing", "Show or hide the Terracing panel under the retainer table",
+            AgentBridgeUiControlKind.Reveal, Market is not null, open, label, () => TerracingOpen = !TerracingOpen);
+    }
+
+    /// <summary>
+    /// The docked Terracing panel: the selected Market item's card and the plan default's card, side by side when the
+    /// pane is wide enough, else stacked.
+    /// </summary>
+    private void DrawTerracingPanel(ListingPlanDraft draft)
+    {
+        var s = ImGuiHelpers.GlobalScale;
+        var width = ImGui.GetContentRegionAvail().X;
+        var gap = 10 * s;
+        if (width >= 640 * s)
         {
-            // With nothing priced yet the fields still relate to each other (percent of any Floor, no Surface limit),
-            // but there are no slots to count under the curve.
-            var anchor = samples.Count > 0 ? samples[0] : (Name: string.Empty, Floor: 1_000_000, Slots: PriceTerraceSpec.MaxTerraces);
-            planTerraceEditor.Sync(draft.PlanId, draft.DefaultTerrace, spec => session.SetDefaultTerrace(spec), anchor.Floor, anchor.Slots);
-            planTerraceEditor.DrawFields(registry);
-            var n = planTerraceEditor.Resolution.Terraces;
-            planTerraceEditor.DrawShape(n, samples.Count > 0 ? anchor.Slots : 0, 300, registry);
-            if (n > 1) planTerraceEditor.DrawRoundingAndLayout(LayoutApplies(draft), registry);
-            var spec = session.Draft?.DefaultTerrace;
+            var left = MathF.Floor((width - gap) * .54f);
+            TerraceEditor.Card("item", left, inner => Market?.DrawSelectedItem(inner));
+            ImGui.SameLine(0, gap);
+            TerraceEditor.Card("plan", width - gap - left, inner => DrawPlanDefaultCard(draft, inner));
+        }
+        else
+        {
+            TerraceEditor.Card("item", width, inner => Market?.DrawSelectedItem(inner));
+            TerraceEditor.Card("plan", width, inner => DrawPlanDefaultCard(draft, inner));
+        }
+    }
+
+    /// <summary>
+    /// The plan default's card: the plan-wide Terraces / Rise / Ceiling (+% only), Shape, Rounding and Layout, sample
+    /// staircases, Set flat, and Apply to inheriting items. Editing the default alone never touches a price; Apply (or an
+    /// item's Set) writes them.
+    /// </summary>
+    private void DrawPlanDefaultCard(ListingPlanDraft draft, float width)
+    {
+        var s = ImGuiHelpers.GlobalScale;
+        var facts = PlanFacts(draft);
+        var samples = facts.Samples;
+        TerraceEditor.CardHeader("Plan Default Terracing", draft.Name, width);
+        ImGui.Dummy(new Vector2(0, 2 * s));
+        // With nothing priced yet the fields still relate to each other (percent of any Floor, no Surface limit),
+        // but there are no slots to count under the curve.
+        var anchor = samples.Count > 0 ? samples[0] : (Name: string.Empty, Floor: 1_000_000, Slots: PriceTerraceSpec.MaxTerraces);
+        planTerraceEditor.Sync(draft.PlanId, draft.DefaultTerrace, spec => session.SetDefaultTerrace(spec), anchor.Floor, anchor.Slots);
+        planTerraceEditor.DrawFields(registry, width);
+        var n = planTerraceEditor.Resolution.Terraces;
+        planTerraceEditor.DrawShape(n, samples.Count > 0 ? anchor.Slots : 0, width, registry);
+        if (n > 1) planTerraceEditor.DrawRoundingAndLayout(facts.LayoutApplies, width, registry);
+        facts = PlanFacts(draft);
+        var spec = session.Draft?.DefaultTerrace;
+        var terraced = spec is { IsFlat: false } && n > 1;
+        if (terraced && samples.Count > 0)
+        {
+            ListingMarketView.Divider(width);
             foreach (var (name, floor, slots) in samples)
             {
-                var resolution = PriceTerracePlanner.Resolve(floor, spec, slots);
-                var steps = PriceTerracePlanner.Staircase(floor, spec, slots, resolution);
-                if (steps.Count == 0) continue;
-                TerraceEditor.DrawStaircase(steps, floor, steps[^1].Price, new Vector2(56, ImGui.GetTextLineHeight()));
-                ImGui.SameLine();
-                ImGui.TextDisabled(name);
-                ImGui.SameLine();
-                ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + 300);
-                ImGui.TextUnformatted(TerraceEditor.StaircaseText(steps));
-                ImGui.PopTextWrapPos();
-            }
-            var inheriting = session.InheritingItems().Count;
-            if (spec is null && inheriting == 0) return;
-            ImGui.Separator();
-            if (spec is not null)
-            {
-                if (ImGui.SmallButton("Set flat")) session.SetDefaultTerrace(null);
-                registry.RegisterLastButton("quartermaster.listings.plan.terracing.flat", "Make the plan default Flat", true,
-                    () => session.SetDefaultTerrace(null), "Set flat");
-                if (inheriting > 0) ImGui.SameLine();
-            }
-            if (inheriting > 0)
-            {
-                var apply = $"Apply to {inheriting} inheriting item{(inheriting == 1 ? "" : "s")}";
-                if (ImGui.SmallButton(apply)) session.ApplyDefaultTerraceToInheriting();
-                registry.RegisterLastButton("quartermaster.listings.plan.terracing.apply", "Re-terrace every inheriting item at its current Floor",
-                    true, () => session.ApplyDefaultTerraceToInheriting(), apply);
+                var steps = PriceTerracePlanner.Staircase(floor, spec, slots, PriceTerracePlanner.Resolve(floor, spec, slots));
+                if (steps.Count > 0) DrawSampleCard(name, floor, steps, width);
             }
         }
-        finally { ImGui.EndPopup(); }
+        var apply = facts.ApplyChanges && facts.Inheriting > 0;
+        if (!terraced && !apply) return;
+        ListingMarketView.Divider(width);
+        var x = ImGui.GetCursorPosX();
+        if (terraced)
+        {
+            if (ImGui.SmallButton("Set flat")) session.SetDefaultTerrace(null);
+            registry.RegisterLastButton("quartermaster.listings.plan.terracing.flat", "Make the plan default Flat", true,
+                () => session.SetDefaultTerrace(null), "Set flat");
+        }
+        if (!apply) return;
+        var label = $"Apply to {facts.Inheriting} inheriting item{(facts.Inheriting == 1 ? "" : "s")}";
+        if (terraced) ImGui.SameLine();
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), x + width - TerraceEditor.SmallButtonWidth(label)));
+        if (ImGui.SmallButton(label)) session.ApplyDefaultTerraceToInheriting();
+        registry.RegisterLastButton("quartermaster.listings.plan.terracing.apply", "Re-terrace every inheriting item at its current Floor",
+            true, () => session.ApplyDefaultTerraceToInheriting(), label);
+    }
+
+    /// <summary>One sample item under the plan default: its name and Floor, then its staircase with prices in the info colour.</summary>
+    private static void DrawSampleCard(string name, int floor, IReadOnlyList<PriceTerrace> steps, float width)
+    {
+        // Sized up front: the enclosing card already holds the draw list's channel split.
+        var s = ImGuiHelpers.GlobalScale;
+        var pad = new Vector2(7 * s, 5 * s);
+        var inner = width - (2 * pad.X);
+        var line = ImGui.GetTextLineHeight();
+        var spacing = ImGui.GetStyle().ItemSpacing.Y;
+        var lines = 1 + TerraceEditor.StepsTextLines(steps, false, inner);
+        var height = (2 * pad.Y) + (lines * line) + ((lines - 1) * spacing);
+        var origin = ImGui.GetCursorScreenPos();
+        var draw = ImGui.GetWindowDrawList();
+        var rounding = ImGui.GetStyle().FrameRounding;
+        draw.AddRectFilled(origin, origin + new Vector2(width, height), TerraceEditor.InsetBg, rounding);
+        draw.AddRect(origin, origin + new Vector2(width, height), TerraceEditor.InsetBorder, rounding);
+        ImGui.BeginGroup();
+        ImGui.SetCursorScreenPos(origin + pad);
+        TerraceEditor.CardHeader(name, $"Floor {floor:N0}", inner);
+        TerraceEditor.DrawStepsText(steps, false, inner, QuartermasterPalette.Info);
+        ImGui.SetCursorScreenPos(origin);
+        ImGui.Dummy(new Vector2(width, height));
+        ImGui.EndGroup();
     }
 
     /// <summary>The characters whose retainers the table shows: the logged-in one first, then the others the plan lists on or opened.</summary>
