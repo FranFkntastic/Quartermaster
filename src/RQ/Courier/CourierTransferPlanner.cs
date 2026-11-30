@@ -166,13 +166,15 @@ public static class CourierTransferPlanner
                 [.. ordered.Select((d, at) => new CourierTrip(source, d.Who, d.Bell, d.Bell, [.. stacksFor[at]]))], [],
                 order.ReturnDestinationHome, order.RequestId), null);
         var all = stacksFor.SelectMany(s => s).ToList();
-        if (all.Any(s => !s.IsGil) && carrier.FreeSlots <= 0)
+        // Stacks merge into the carrier's partial stacks of the same item first: a manifest that merges entirely needs no free slot.
+        if (carrier.FreeSlots <= 0 && CourierPlanner.SlotsAdded(carrier.Stock, all) > 0)
             return Refuse("BagSlotLimit", $"{carrierScope.CharacterName} has no free bag slot.");
-        // One pickup carries every destination's stacks; only a manifest past the carrier's free slots takes more trips.
+        // One pickup carries every destination's stacks; only a manifest past the carrier's free slots (counted as merged
+        // stacks beside its own) takes more trips.
         var last = ordered[^1];
         var whole = new CourierTrip(source, last.Who, pickup!, last.Bell, [.. all],
             ordered.Count == 1 ? default : [.. ordered.Select((d, at) => new CourierDropoff(d.Who, d.Bell, [.. stacksFor[at]]))]);
-        var packed = CourierPlanner.Pack(all, Math.Max(1, carrier.FreeSlots), int.MaxValue).ToList();
+        var packed = CourierPlanner.Pack(all, Math.Max(1, carrier.FreeSlots), int.MaxValue, carrier.Stock).ToList();
         // Gil takes no bag slot and Pack puts it in batch 0; when the primary only receives gil and extras span
         // multiple trips, keep that gil in the final batch so the run still finishes on the primary destination.
         if (packed.Count > 1 && ordered.Count > 1 && stacksFor[^1].All(s => s.IsGil))

@@ -89,6 +89,7 @@ public sealed class CourierJournal
     /// <summary>
     /// 0: a schedule written before batching (per-stack placement, carrier travels in CarrierToSource).
     /// 1: batched placement and trades, carrier travels to the pickup during EnsureSource.
+    /// 2: a plan of character visits (<see cref="CourierTrip.Visits"/>): each step's Dropoff names its visit.
     /// </summary>
     public int ScheduleVersion { get; set; }
     /// <summary>
@@ -223,6 +224,11 @@ public sealed class CourierConductor
         for (int i = 0; i < r.Plan.Trips.Length; i++)
         {
             var trip = r.Plan.Trips[i];
+            if (trip.Visited)
+            {
+                foreach (var step in VisitSteps(r, i)) yield return step;
+                continue;
+            }
             var deliveries = trip.AllDeliveries();
             // One bell session per side and one trade per hand-off: the placement port and the trade
             // runner both work through the whole trip manifest without leaving the bell or the trade.
@@ -278,12 +284,121 @@ public sealed class CourierConductor
         yield return new(CourierPhase.Finish, 0, []);
     }
     /// <summary>
+    /// The steps of a trip planned as character visits, each step's Dropoff naming its visit. Every visit switches to its
+    /// character at its bell (the carrier sets out for that bell meanwhile, only when the visit trades with it), then runs
+    /// what frees bag slots first: bag-to-retainer deposits, the carrier's hand-in and its deposit, retainer-to-retainer
+    /// passes, the retrieval and hand-out (batched in place when the bags are tight), retainer-to-bag stays, and last the
+    /// character's consolidation when no later visit delivers to it.
+    /// </summary>
+    private static IEnumerable<CourierStep> VisitSteps(CourierJournal r, int i)
+    {
+        var trip = r.Plan.Trips[i];
+        for (var v = 0; v < trip.Visits.Length; v++)
+        {
+            var visit = trip.Visits[v];
+            ImmutableArray<Shipment> handIn = visit.HandIn.IsDefault ? [] : visit.HandIn, handOut = visit.HandOut.IsDefault ? [] : visit.HandOut;
+            yield return new(CourierPhase.EnsureSource, i, [], v);
+            if (visit.Deposits is { IsEmpty: false } deposits)
+                yield return new(CourierPhase.Deposit, i, deposits, v);
+            if (!handIn.IsEmpty)
+            {
+                yield return new(CourierPhase.CarrierToDestination, i, [], v);
+                yield return new(CourierPhase.HandIn, i, handIn, v);
+                yield return new(CourierPhase.Deposit, i, handIn, v);
+            }
+            if (visit.Passes is { IsEmpty: false } passes)
+            {
+                yield return new(CourierPhase.Retrieve, i, passes, v);
+                yield return new(CourierPhase.Deposit, i, passes, v);
+            }
+            if (!handOut.IsEmpty)
+            {
+                yield return new(CourierPhase.Retrieve, i, handOut, v);
+                // A visit that took a hand-in already met the carrier at this bell.
+                if (handIn.IsEmpty) yield return new(CourierPhase.CarrierToSource, i, [], v);
+                yield return new(CourierPhase.HandOut, i, handOut, v);
+            }
+            if (visit.Stays is { IsEmpty: false } stays)
+            {
+                yield return new(CourierPhase.Retrieve, i, stays, v);
+                yield return new(CourierPhase.Deposit, i, stays, v);
+            }
+            if (r.Plan.Consolidations.Any(c => CourierPlanner.Exact(c.Destination, visit.Character)) && !DeliveredLater(r, i, v, visit.Character))
+                yield return new(CourierPhase.Consolidate, i, [], v);
+        }
+    }
+    /// <summary>Whether a visit after visit <paramref name="v"/> of trip <paramref name="i"/> hands in to, or moves stock of, <paramref name="who"/>.</summary>
+    private static bool DeliveredLater(CourierJournal r, int i, int v, OwnerScope who)
+    {
+        for (var k = i; k < r.Plan.Trips.Length; k++)
+        {
+            var visits = r.Plan.Trips[k].Visited ? r.Plan.Trips[k].Visits : [];
+            for (var w = k == i ? v + 1 : 0; w < visits.Length; w++)
+                if (CourierPlanner.Exact(visits[w].Character, who) && (!visits[w].HandIn.IsDefaultOrEmpty || !visits[w].Local.IsDefaultOrEmpty))
+                    return true;
+        }
+        return false;
+    }
+    /// <summary>The visit a step of a visit-planned trip serves (its Dropoff).</summary>
+    private static CourierVisit VisitOf(CourierTrip t, CourierStep s) =>
+        t.Visited && s.Dropoff >= 0 && s.Dropoff < t.Visits.Length ? t.Visits[s.Dropoff]
+            : throw new CourierFault(CourierOutcome.Failed, "ScheduleShapeMismatch", $"Trip has no visit {s.Dropoff}.");
+    /// <summary>
+    /// Where a destination step meets its character: the visit a visit-planned trip's step serves, otherwise the drop-off
+    /// it names (<see cref="CourierTrip.DropoffAt"/>).
+    /// </summary>
+    private static CourierDropoff StopOf(CourierTrip t, CourierStep s)
+    {
+        if (!t.Visited) return t.DropoffAt(s.Dropoff);
+        var visit = VisitOf(t, s);
+        return new(visit.Character, visit.Bell, visit.HandIn.IsDefault ? [] : visit.HandIn);
+    }
+    /// <summary>Whether two steps serve the same visit of the same trip.</summary>
+    private static bool SameVisit(CourierStep a, CourierStep b) => a.Trip == b.Trip && a.Dropoff == b.Dropoff;
+    /// <summary>
+    /// The carrier visit (one that trades with the carrier) nearest after (<paramref name="step"/> 1) or before (-1) the
+    /// step at <paramref name="cursor"/>, skipping that step's own visit and visits that never touch the carrier.
+    /// </summary>
+    private static CourierVisit? CarrierVisit(CourierJournal r, ImmutableArray<CourierStep> steps, int cursor, int step)
+    {
+        if (cursor < 0 || cursor >= steps.Length) return null;
+        var own = steps[cursor];
+        for (var k = cursor + step; k >= 0 && k < steps.Length; k += step)
+        {
+            var x = steps[k];
+            if (!InTrip(x.Phase) || x.Phase == CourierPhase.Claim || SameVisit(x, own) || x.Trip >= r.Plan.Trips.Length) continue;
+            var t = r.Plan.Trips[x.Trip];
+            if (t.Visited && x.Dropoff >= 0 && x.Dropoff < t.Visits.Length && t.Visits[x.Dropoff].Carried) return t.Visits[x.Dropoff];
+        }
+        return null;
+    }
+    /// <summary>
+    /// <paramref name="batch"/> less <paramref name="removed"/>, unit for unit by shipment (all but Units), taken from its
+    /// last stacks first so the leading stacks keep their shape.
+    /// </summary>
+    private static ImmutableArray<Shipment> Minus(ImmutableArray<Shipment> batch, IEnumerable<Shipment> removed)
+    {
+        var left = removed.GroupBy(x => x with { Units = 0 }).ToDictionary(g => g.Key, g => g.Sum(x => (long)x.Units));
+        var kept = new List<Shipment>();
+        for (var k = batch.Length - 1; k >= 0; k--)
+        {
+            var x = batch[k]; var key = x with { Units = 0 };
+            var take = (int)Math.Min(x.Units, left.GetValueOrDefault(key));
+            if (take > 0) left[key] -= take;
+            if (x.Units > take) kept.Add(x with { Units = x.Units - take });
+        }
+        if (left.Values.Any(units => units > 0))
+            throw new CourierFault(CourierOutcome.Failed, "ScheduleShapeMismatch", "A batch split removed stacks its batch does not hold.");
+        kept.Reverse();
+        return [.. kept];
+    }
+    /// <summary>
     /// Whether every trip is the owner's own: the run then never needs, contacts or waits on a carrier. A run
     /// journaled before that, which already claimed the carrier, keeps it until it finishes.
     /// </summary>
     private static bool Carrierless(CourierJournal r) => !r.PeerClaimed && r.Plan.Trips.All(t => t.Local);
     /// <summary>Whether a trip's source is the run's carrier: it delivers stock the carrier already holds.</summary>
-    internal static bool FromCarrier(CourierJournal r, CourierTrip t) => !t.Local && CourierPlanner.Exact(t.Source, r.Settings.Carrier);
+    internal static bool FromCarrier(CourierJournal r, CourierTrip t) => !t.Visited && !t.Local && CourierPlanner.Exact(t.Source, r.Settings.Carrier);
     private static bool SameCustody(ImmutableArray<Shipment> a, ImmutableArray<Shipment> b) => Custody.Covers(a, b) && Custody.Covers(b, a);
     private static ImmutableArray<Shipment> Held(CourierReceipt receipt) => receipt.Custody.IsDefault ? [] : receipt.Custody;
     /// <summary>
@@ -830,7 +945,7 @@ public sealed class CourierConductor
                     throw Fault("ResumeCheckpointMismatch", string.Join("; ", new[] { Drift("Owner", r.OwnerCheckpoint, owner, r),
                         carrierless ? "" : Drift("Carrier", r.CarrierCheckpoint, carrier, r) }.Where(x => x.Length > 0)) + ".");
             }
-            if (r.Schedule.IsEmpty) { r.Schedule = [.. Steps(r)]; r.ScheduleVersion = 1; }
+            if (r.Schedule.IsEmpty) { r.Schedule = [.. Steps(r)]; r.ScheduleVersion = r.Plan.Trips.Any(trip => trip.Visited) ? 2 : 1; }
             // Begin may succeed on the peer even if its acknowledgement is lost.
             if(stop)throw new CourierFault(CourierOutcome.Cancelled,"StopBeforeBegin","Begin was not dispatched.");
             r.State = "Running"; r.Code=r.Detail=""; store.Save(r); beginAttempted = true; Volatile.Write(ref carrierStop, null);
@@ -846,12 +961,15 @@ public sealed class CourierConductor
                 if (!carrierless) (trade as ICourierHoldPort)?.CheckHold();
                 if (stop) throw new CourierFault(CourierOutcome.Cancelled, "StopRequested", "Stopped at verified checkpoint.");
                 var s = steps[r.Cursor]; var t = r.Plan.Trips[s.Trip];
-                // The drop-off a destination step serves: the trip's one destination unless it has several.
-                var at = t.DropoffAt(s.Dropoff);
+                // The drop-off a destination step serves: the trip's one destination unless it has several; on a
+                // visit-planned trip, the visit the step serves.
+                var at = StopOf(t, s);
                 bool ownerOnly = s.Phase is CourierPhase.EnsureSource or CourierPhase.Retrieve or CourierPhase.Deposit
                     or CourierPhase.Consolidate or CourierPhase.ReturnOwner or CourierPhase.ReturnDestinationHome;
                 // CarrierToSource and ReturnCarrier settle the move themselves; any other carrier step needs it settled first.
-                if (r.CarrierMove != null && !ownerOnly && s.Phase is not (CourierPhase.CarrierToSource or CourierPhase.ReturnCarrier))
+                // A visit's rendezvous settles it too, to see where the carrier went.
+                if (r.CarrierMove != null && !ownerOnly && s.Phase is not (CourierPhase.CarrierToSource or CourierPhase.ReturnCarrier) &&
+                    !(t.Visited && s.Phase == CourierPhase.CarrierToDestination))
                     await SettleMove();
                 else if (r.CarrierMove is { } resumed && carrierMove == null && ownerOnly)
                     carrierMove = Dispatch(resumed); // A resumed run sets the carrier off again behind the owner.
@@ -863,26 +981,58 @@ public sealed class CourierConductor
                 }
                 // A trip's bag slots are re-checked once, before anything of it is retrieved. A resumed,
                 // partly retrieved batch is never the whole manifest, so it cannot re-split the trip.
-                if (s.Phase == CourierPhase.Retrieve && steps[r.Cursor - 1].Phase == CourierPhase.EnsureSource &&
+                if (s.Phase == CourierPhase.Retrieve && !t.Visited && steps[r.Cursor - 1].Phase == CourierPhase.EnsureSource &&
                     (r.ScheduleVersion == 0 ? s.Batch[0] == t.Manifest[0] : s.Batch.SequenceEqual(t.Manifest)))
                 {
-                    // Stacks already in the owner's bags take no owner slot; only retainer-sourced ones are retrieved into it.
-                    var retrieved = t.Manifest.Count(x => x.From != null);
-                    // Gil takes no slot anywhere: a gil-only trip needs no free slot at all.
-                    var slotted = t.Manifest.Count(x => !x.IsGil);
-                    // A local trip takes nothing into the carrier's bags.
+                    // Slots count merged stacks (CourierPlanner.SlotsAdded). Stacks already in the owner's bags take no
+                    // owner slot; only retainer-sourced ones are retrieved into it.
+                    var retrieved = CourierPlanner.SlotsAdded(owner.Stock, t.Manifest.Where(x => x.From != null));
+                    // Gil takes no slot anywhere: a gil-only trip needs no free slot at all. A local trip takes nothing
+                    // into the carrier's bags.
+                    var slotted = t.Local ? 0 : CourierPlanner.SlotsAdded(carrier.Stock, t.Manifest);
                     var room = t.Local ? int.MaxValue : carrier.FreeSlots;
                     if (slotted > 0 && room <= 0 || retrieved > 0 && owner.FreeSlots <= 0)
                         throw new CourierFault(CourierOutcome.Failed, "BagSlotLimit", "No free slot for the next trip.");
                     if (slotted > room || retrieved > owner.FreeSlots)
                     {
                         // Each split trip keeps only the drop-offs its stacks are bound for.
-                        var split = CourierPlanner.Pack(t.Manifest, room, owner.FreeSlots).Select(t.Carrying).ToArray();
+                        var split = CourierPlanner.Pack(t.Manifest, room, owner.FreeSlots, t.Local ? null : carrier.Stock, owner.Stock).Select(t.Carrying).ToArray();
                         r.Plan = r.Plan with { Trips = r.Plan.Trips.RemoveAt(s.Trip).InsertRange(s.Trip, split) };
                         // Previous trips may have dynamic hand-in batches; only replace the unstarted suffix.
                         var remaining = Steps(r).SkipWhile(x => x.Trip != s.Trip).Skip(1);
                         steps = r.Schedule = [.. steps.Take(r.Cursor), .. remaining];
                         s = steps[r.Cursor]; t = r.Plan.Trips[s.Trip]; at = t.DropoffAt(s.Dropoff); store.Save(r);
+                    }
+                }
+                // A visit's retrieval is checked against fresh bags before anything of it is retrieved, every time (a
+                // resumed, partly retrieved batch only holds what is still in the retainers). The carrier must have room
+                // for the whole hand-out it feeds; it cannot shed cargo at a giver's bell, so a carrier that shrank since
+                // planning fails here, before anything moves. Bags too tight for every retainer stack retrieve and hand
+                // out (or pass on) in batches at this same bell: Retrieve(head), [rendezvous], HandOut(head),
+                // Retrieve(tail), HandOut(tail). Stacks that stay in the bags keep their slots and cannot go in batches.
+                if (s.Phase == CourierPhase.Retrieve && t.Visited)
+                {
+                    var use = r.Cursor + 1;
+                    while (use < steps.Length && SameVisit(steps[use], s) && steps[use].Phase is not (CourierPhase.HandOut or CourierPhase.Deposit)) use++;
+                    if (use >= steps.Length || !SameVisit(steps[use], s) || steps[use].Phase is not (CourierPhase.HandOut or CourierPhase.Deposit))
+                        throw new CourierFault(CourierOutcome.Failed, "ScheduleShapeMismatch", "A visit's retrieval has no hand-out or deposit after it.");
+                    var consumer = steps[use];
+                    var outbound = consumer.Phase == CourierPhase.HandOut;
+                    if (outbound && CourierPlanner.SlotsAdded(carrier.Stock, consumer.Batch) is var cargo && cargo > carrier.FreeSlots)
+                        throw new CourierFault(CourierOutcome.Failed, "BagSlotLimit",
+                            $"{carrier.Character.CharacterName} has {carrier.FreeSlots} free bag slot(s); {owner.Character.CharacterName}'s hand-out needs {cargo}.");
+                    var retained = s.Batch.Where(x => x.From != null && !x.IsGil).ToList();
+                    if (CourierPlanner.SlotsAdded(owner.Stock, retained) is var needed && needed > owner.FreeSlots)
+                    {
+                        var head = 0;
+                        while (head < retained.Count && CourierPlanner.SlotsAdded(owner.Stock, retained.Take(head + 1)) <= owner.FreeSlots) head++;
+                        if (head == 0 || !outbound && consumer.Batch.Any(x => x.To == null))
+                            throw new CourierFault(CourierOutcome.Failed, "BagSlotLimit",
+                                $"{owner.Character.CharacterName} has {owner.FreeSlots} free bag slot(s); the retrieval needs {needed}.");
+                        ImmutableArray<Shipment> tail = [.. retained.Skip(head)];
+                        steps = r.Schedule = [.. steps.Take(r.Cursor), s with { Batch = Minus(s.Batch, tail) }, .. steps[(r.Cursor + 1)..use],
+                            consumer with { Batch = Minus(consumer.Batch, tail) }, s with { Batch = tail }, consumer with { Batch = tail }, .. steps.Skip(use + 1)];
+                        s = steps[r.Cursor]; store.Save(r);
                     }
                 }
                 // Gil is fresh-checked against both caps before any of it is traded: the source must carry it and
@@ -904,21 +1054,16 @@ public sealed class CourierConductor
                     throw new CourierFault(CourierOutcome.Failed, shortfall.Key.Item == CourierPlanner.GilItemId
                         ? s.Phase == CourierPhase.Retrieve ? "SourceGilShort" : "DestinationGilShort" : "BagStockShort",
                         $"{shortfall.First().Name}: {owner.Character.CharacterName} holds {owner.Count(shortfall.Key.Item, shortfall.Key.Hq):N0}, the step needs {shortfall.Sum(x => (long)x.Units):N0}.");
-                if (s.Phase == CourierPhase.HandIn && owner.FreeSlots < s.Batch.Count(x => !x.IsGil))
+                if (s.Phase == CourierPhase.HandIn && CourierPlanner.SlotsAdded(owner.Stock, s.Batch) > owner.FreeSlots)
                 {
                     // Hand in retainer-bound stacks before bag-bound ones so each Deposit frees slots for the next batch.
                     var ordered = s.Batch.Any(x => x.To == null) && s.Batch.Any(x => x.To != null)
                         ? [.. s.Batch.Where(x => x.To != null), .. s.Batch.Where(x => x.To == null)]
                         : s.Batch;
-                    int count = 0, slots = owner.FreeSlots;
-                    foreach (var unit in ordered)
-                    {
-                        if (unit.IsGil) { count++; continue; } // Gil needs no bag slot.
-                        // A partial stack can take a whole manifest slot without consuming a free bag slot.
-                        var held = owner.Count(unit.Item, unit.Hq) + ordered.Take(count).Where(x => x.Item == unit.Item && x.Hq == unit.Hq).Sum(x => x.Units);
-                        if ((unit.StackSize - held % unit.StackSize) % unit.StackSize < unit.Units && --slots < 0) break;
-                        count++;
-                    }
+                    // The longest leading run whose merged stacks fit the free slots (gil needs none; units first fill the
+                    // owner's partial stacks of the same item).
+                    var count = 0;
+                    while (count < ordered.Length && CourierPlanner.SlotsAdded(owner.Stock, ordered.Take(count + 1)) <= owner.FreeSlots) count++;
                     if (count == 0) throw new CourierFault(CourierOutcome.Failed, "DestinationBagsFull", "Cannot accept the next custody stack.");
                     if (count < ordered.Length)
                     {
@@ -950,8 +1095,9 @@ public sealed class CourierConductor
                 if (!carrierless && !CourierPlanner.Exact(carrier.Character, r.Settings.Carrier) ||
                     !SameCustody(status.Custody, r.Custody) && !claimLanded)
                     throw Fault("CustodyMismatch", "Carrier identity or custody changed.");
+                // Every step of a visit runs as the visit's character.
                 if (s.Phase is CourierPhase.Retrieve or CourierPhase.CarrierToSource or CourierPhase.HandOut &&
-                    !CourierPlanner.Exact(owner.Character, t.Source) ||
+                    !CourierPlanner.Exact(owner.Character, t.Visited ? at.Destination : t.Source) ||
                     s.Phase is CourierPhase.Deposit or CourierPhase.CarrierToDestination or CourierPhase.HandIn or CourierPhase.Consolidate &&
                     !CourierPlanner.Exact(owner.Character, at.Destination)) throw Fault("OwnerIdentityMismatch", owner.Character.CharacterName);
                 if (stop) throw new CourierFault(CourierOutcome.Cancelled,"StopRequested","Stopped before dispatch.");
@@ -965,6 +1111,37 @@ public sealed class CourierConductor
                 CourierReceipt? finished = null;
                 switch (s.Phase)
                 {
+                    case CourierPhase.EnsureSource when t.Visited:
+                    {
+                        // The carrier sets out for this bell in the background only when the visit trades with it (it may
+                        // already be on its way, or there from the previous carrier visit). A visit that does not trade
+                        // never sends it here; ahead of the run's first carrier visit it sets out for that one meanwhile.
+                        var visit = VisitOf(t, s);
+                        if (visit.Carried)
+                        {
+                            if (r.CarrierMove is { } underway && !(underway.Command == CourierCommand.Travel && underway.Bell?.SamePlace(visit.Bell) == true))
+                                await SettleMove();
+                            if (r.CarrierMove == null && CarrierVisit(r, steps, r.Cursor, -1)?.Bell.SamePlace(visit.Bell) != true)
+                                Launch(new(Guid.NewGuid(), CourierCommand.Travel, visit.Character, visit.Bell));
+                        }
+                        else if (r.CarrierMove == null && r.Custody.IsEmpty && CarrierVisit(r, steps, r.Cursor, -1) == null &&
+                            CarrierVisit(r, steps, r.Cursor, 1) is { } firstVisit)
+                            Launch(new(Guid.NewGuid(), CourierCommand.Travel, firstVisit.Character, firstVisit.Bell));
+                        await Switch(visit.Character, visit.Bell.World); await Meet(visit.Bell); break;
+                    }
+                    case CourierPhase.CarrierToSource when t.Visited:
+                    case CourierPhase.CarrierToDestination when t.Visited:
+                    {
+                        // The carrier set out for this bell in the background (when the visit began, or after the previous
+                        // visit's last trade). A resume whose move already settled sends it here; a carrier already at the
+                        // bell arrives on the first tick.
+                        var visit = VisitOf(t, s);
+                        if (!(await SettleMove() is { Command: CourierCommand.Travel, Bell: { } arrived } && arrived.SamePlace(visit.Bell)) &&
+                            CarrierVisit(r, steps, r.Cursor, -1)?.Bell.SamePlace(visit.Bell) != true)
+                            await Send(r, CourierCommand.Travel, owner.Character, [], visit.Bell, id: intent.Id);
+                        await calls.Call("Rendezvous", 30, d => bells.ObserveTradeableAsync(r.Settings.Carrier!, d), observation: true);
+                        break;
+                    }
                     case CourierPhase.EnsureSource when t.Local:
                         // The carrier is not needed here. Ahead of the run's first carrier trip it sets out for that
                         // pickup meanwhile; later ones it heads for after the previous hand-in.
@@ -1157,7 +1334,26 @@ public sealed class CourierConductor
                 // The trip's last hand-in frees the carrier (a bag-slot split leaves custody for the next one, and so does
                 // every drop-off of a trip with several but its last, whose next destination step moves the carrier on): it
                 // sets out for the next trip's pickup, or home, while the owner deposits, consolidates and returns.
-                if (s.Phase == CourierPhase.HandIn && r.Custody.IsEmpty && r.CarrierMove == null && !stop)
+                // A visit's last trade frees the carrier from this bell: it sets out for the next carrier visit (carrying any
+                // cargo still bound elsewhere), or home once nothing is left to carry, while the owner finishes here.
+                if (t.Visited && s.Phase is CourierPhase.HandIn or CourierPhase.HandOut && r.CarrierMove == null && !stop &&
+                    !steps.Skip(r.Cursor).TakeWhile(x => SameVisit(x, s) && InTrip(x.Phase)).Any(x => x.Phase is CourierPhase.HandIn or CourierPhase.HandOut))
+                {
+                    var here = VisitOf(t, s);
+                    CourierCarrierMove? next = CarrierVisit(r, steps, r.Cursor - 1, 1) is { } following
+                        ? !following.Bell.SamePlace(here.Bell) ? new(Guid.NewGuid(), CourierCommand.Travel, following.Character, following.Bell) : null
+                        : r.Custody.IsEmpty && steps.Skip(r.Cursor).Any(x => x.Phase == CourierPhase.ReturnCarrier)
+                            ? new(Guid.NewGuid(), CourierCommand.ReturnHome, r.Start, null, Detach: true) : null;
+                    if (next != null)
+                    {
+                        // The snapshot the owner-only steps reuse while the carrier is away.
+                        status = await Send(r, CourierCommand.Status, r.Start, []);
+                        carrier = status.Bags ?? throw Fault("CarrierBagsMissing", "Missing before the carrier set out.");
+                        if (status.Unconfirmed == null && SameCustody(status.Custody, r.Custody))
+                            Launch(next);
+                    }
+                }
+                if (!t.Visited && s.Phase == CourierPhase.HandIn && r.Custody.IsEmpty && r.CarrierMove == null && !stop)
                 {
                     CourierCarrierMove? next = Carried(r, s.Trip, 1) is { } following
                         ? !following.Pickup.SamePlace(at.Dropoff)
