@@ -380,47 +380,48 @@ internal sealed class ListingMarketView
         var effective = session.EffectiveTerrace(itemId, quality);
         var resolution = PriceTerracePlanner.Resolve(floor, effective, largest);
         var terraced = !resolution.IsFlat;
-        // An item the plan holds no slots of has no price to set here.
-        if (count == 0) return;
-
         ImGui.Separator();
-        ImGui.TextDisabled(terraced ? $"Floor ({count} slots)" : $"All {count} slots");
-        ImGui.SameLine();
-        ImGui.BeginDisabled(count == 0);
-        ImGui.SetNextItemWidth(84);
-        var enter = ImGui.InputTextWithHint("##all-slots-price", current > 0 ? current.ToString("N0") : string.Empty, ref input, 16,
-            ImGuiInputTextFlags.EnterReturnsTrue);
-        Registry?.RegisterLastAction("quartermaster.listings.market.floor", "Floor price to Set for this item (gil); empty uses the current Floor",
-            AgentBridgeUiControlKind.Input, count > 0, false, input,
-            new AgentBridgeActionArgumentSchema([new("price", AgentBridgeActionArgumentKind.Integer, Required: false, Minimum: 1, Maximum: ListingPlanInput.MaxUnitPrice)]),
-            arguments =>
+        // An item the plan holds no slots of has no price to set, only its terracing profile to choose ahead of time.
+        if (count > 0)
+        {
+            ImGui.TextDisabled(terraced ? $"Floor ({count} slots)" : $"All {count} slots");
+            ImGui.SameLine();
+            ImGui.BeginDisabled(count == 0);
+            ImGui.SetNextItemWidth(84);
+            var enter = ImGui.InputTextWithHint("##all-slots-price", current > 0 ? current.ToString("N0") : string.Empty, ref input, 16,
+                ImGuiInputTextFlags.EnterReturnsTrue);
+            Registry?.RegisterLastAction("quartermaster.listings.market.floor", "Floor price to Set for this item (gil); empty uses the current Floor",
+                AgentBridgeUiControlKind.Input, count > 0, false, input,
+                new AgentBridgeActionArgumentSchema([new("price", AgentBridgeActionArgumentKind.Integer, Required: false, Minimum: 1, Maximum: ListingPlanInput.MaxUnitPrice)]),
+                arguments =>
+                {
+                    var value = arguments is { ValueKind: JsonValueKind.Object } a && a.TryGetProperty("price", out var p) && p.TryGetInt32(out var v)
+                        ? Math.Clamp(v, 1, ListingPlanInput.MaxUnitPrice) : 0;
+                    input = value > 0 ? value.ToString(CultureInfo.InvariantCulture) : string.Empty;
+                    return AgentBridgeUiActionResult.Ok(value == 0 ? "Floor input cleared." : $"Floor input is {value:N0}.");
+                });
+            ImGui.SameLine();
+            var set = ImGui.SmallButton("Set");
+            int Apply()
             {
-                var value = arguments is { ValueKind: JsonValueKind.Object } a && a.TryGetProperty("price", out var p) && p.TryGetInt32(out var v)
-                    ? Math.Clamp(v, 1, ListingPlanInput.MaxUnitPrice) : 0;
-                input = value > 0 ? value.ToString(CultureInfo.InvariantCulture) : string.Empty;
-                return AgentBridgeUiActionResult.Ok(value == 0 ? "Floor input cleared." : $"Floor input is {value:N0}.");
-            });
-        ImGui.SameLine();
-        var set = ImGui.SmallButton("Set");
-        int Apply()
-        {
-            var value = ListingPlanInput.Commit(input, ListingPlanInput.MaxUnitPrice) is > 0 and var v ? v
-                : ListingPlanCatalog.ItemFloor(session.Draft?.Assignments ?? [], itemId, quality);
-            // Every character's slots of the item move together: the Floor and, when terraced, the staircase above it.
-            return value > 0 ? session.SetItemFloorWithTerrace(itemId, quality, value) : -1;
-        }
-        Registry?.RegisterLastAction("quartermaster.listings.market.set", "Set the item's Floor and write its terraced prices into the plan",
-            AgentBridgeUiControlKind.Button, count > 0, false, floor.ToString("N0"), null,
-            _ => Apply() is >= 0 and var changed ? AgentBridgeUiActionResult.Ok($"{changed} slot prices changed.")
-                : AgentBridgeUiActionResult.Fail("No Floor to set."));
-        ImGui.EndDisabled();
-        if ((enter || set) && count > 0 && Apply() >= 0)
-        {
-            ImGui.CloseCurrentPopup();
-            return;
-        }
+                var value = ListingPlanInput.Commit(input, ListingPlanInput.MaxUnitPrice) is > 0 and var v ? v
+                    : ListingPlanCatalog.ItemFloor(session.Draft?.Assignments ?? [], itemId, quality);
+                // Every character's slots of the item move together: the Floor and, when terraced, the staircase above it.
+                return value > 0 ? session.SetItemFloorWithTerrace(itemId, quality, value) : -1;
+            }
+            Registry?.RegisterLastAction("quartermaster.listings.market.set", "Set the item's Floor and write its terraced prices into the plan",
+                AgentBridgeUiControlKind.Button, count > 0, false, floor.ToString("N0"), null,
+                _ => Apply() is >= 0 and var changed ? AgentBridgeUiActionResult.Ok($"{changed} slot prices changed.")
+                    : AgentBridgeUiActionResult.Fail("No Floor to set."));
+            ImGui.EndDisabled();
+            if ((enter || set) && count > 0 && Apply() >= 0)
+            {
+                ImGui.CloseCurrentPopup();
+                return;
+            }
 
-        ImGui.SameLine();
+            ImGui.SameLine();
+        }
         var label = session.TerraceDiverges(itemId, quality) ? "Custom slots" : TerraceEditor.Summary(effective, floor, largest);
         if (TerraceEditor.CaretButton("terrace-pill", label, terracingOpen)) terracingOpen = !terracingOpen;
         Registry?.RegisterLastItem("quartermaster.listings.market.terracing", "Show or hide this item's terracing",
