@@ -80,7 +80,7 @@ public sealed class CourierRunTests : IDisposable
         Assert.Equal("Interrupted", engine.Snapshot().State);
         var result = await engine.StartAsync(Plan(), cfg);
         Assert.True(result.State == "Completed", result.Code + ":" + result.Detail);
-        Assert.Equal(3, owner.Sends); Assert.Equal(7, owner.Deposited); Assert.Equal(10, mule.Units);
+        Assert.Equal(2, owner.Sends); Assert.Equal(7, owner.Deposited); Assert.Equal(10, mule.Units);
     }
     [Theory]
     [InlineData(-1, false)]
@@ -109,7 +109,7 @@ public sealed class CourierRunTests : IDisposable
         engine=Conductor();
         var completed=await engine.StartAsync(Plan(),cfg);
         Assert.True(completed.State=="Completed",completed.Code+":"+completed.Detail);
-        Assert.Equal(3,owner.Sends);Assert.Equal(7,owner.Deposited);Assert.Equal(10,mule.Units);
+        Assert.Equal(2,owner.Sends);Assert.Equal(7,owner.Deposited);Assert.Equal(10,mule.Units);
     }
     [Fact]
     public async Task FollowerRefusesUnpairedDisarmedAndNonCustodyStock()
@@ -175,13 +175,105 @@ public sealed class CourierRunTests : IDisposable
         engine = Conductor();
         var resumed = await engine.StartAsync(Plan(), cfg);
         Assert.True(resumed.State == "Completed", resumed.Code + ":" + resumed.Detail);
-        // Three trips of the seven units, each received once; of the first trip's three, two were stowed outside the run.
-        Assert.Equal((3, 7 - 2, 10), (owner.Receives, owner.Deposited, mule.Units));
+        // Two trips of the seven units (3, then 3+1 merged into one carrier slot), each received once; of the first trip's three, two were stowed outside the run.
+        Assert.Equal((2, 7 - 2, 10), (owner.Receives, owner.Deposited, mule.Units));
         Assert.Equal(["DeliveredThenPlaced"], owner.Attested);
         var r = engine.Journal();
         var placed = Assert.Single(r.PlacedOutside);
         Assert.Equal((2, "DeliveredThenPlaced", "stow-after-hand-in"), (placed.Units.Sum(x => x.Units), placed.Disposition, placed.Operations.Single()));
         Assert.Equal(7, Assert.Single(resumed.Lines).Moved); Assert.Empty(r.Custody);
+    }
+    static ItemMetadata Meta(uint id) => new(id, "Titanium Ore", null, false, null, null, null, null, null, null, null, false, true, null, null, 3);
+    TargetPlanItem Move(OwnerScope from, ulong fromRetainer, OwnerScope to, ulong? toRetainer) => new()
+    {
+        StowagePlanId = plan.Id, ItemId = Ore, ItemName = "Titanium Ore", Quality = ItemQualityPolicy.NqOnly,
+        Courier = new CourierLine { Entries = [new(from, fromRetainer, 0, 0), new(to, toRetainer)] },
+    };
+    static CourierLocation Place(OwnerScope who, ulong? retainer, int units, int free = 5) =>
+        new(who, retainer, new(who, free, units > 0 ? [new(Ore, false, units)] : []));
+    void CrashAfter(int confirms, string crash)
+    {
+        wire.CrashAfterConfirms = confirms;
+        wire.CrashCheckpoint = () =>
+        {
+            File.Copy(Path.Combine(dir, "courier-run.json"), Path.Combine(crash, "courier-run.json"));
+            File.Copy(Path.Combine(dir, "courier-custody.json"), Path.Combine(crash, "courier-custody.json"));
+        };
+    }
+    (ulong Character, ulong Retainer, int Units)[] Stowed() =>
+        [.. owner.Retainers!.Where(x => x.Value != 0).Select(x => (x.Key.Item1.LocalContentId!.Value, x.Key.Item2, x.Value)).OrderBy(x => x)];
+
+    // One trip relays through four characters: A gives to B and C; B receives, gives to D and takes a retainer stack
+    // into its bags in the same visit. The run stops mid-visit at B while the carrier holds C's and D's cargo beside
+    // its own, then both processes restart from the journals as they were on disk. Replaying a trade or a retrieval
+    // there duplicates or strands real items across accounts, and nothing in the UI shows which side drifted.
+    [Fact]
+    public async Task MultiVisitRelayResumedMidVisitConservesCustodyAndSettlesExactly()
+    {
+        OwnerScope a = source, b = destination, c = Who(5), d = Who(6);
+        static MeetingBell At(uint n) => new(n, 1, n, 0, 0, 0, $"Bell {n}");
+        cfg = cfg with { LocalRoster = [a, b, c, d], Bells = cfg.Bells.SetItem(2, At(2)).Add(5, At(5)).Add(6, At(6)) };
+        owner.Retainers = new() { [(a, 11)] = 3, [(a, 12)] = 3, [(b, 21)] = 3, [(b, 23)] = 3 };
+        var built = CourierPlanner.Build(plan, [Move(a, 11, b, 22), Move(a, 12, c, 52), Move(b, 21, d, 62), Move(b, 23, b, null)],
+            [Place(a, null, 0), Place(a, 11, 3), Place(a, 12, 3), Place(b, null, 0), Place(b, 21, 3), Place(b, 22, 0), Place(b, 23, 3),
+             Place(c, null, 0), Place(c, 52, 0), Place(d, null, 0), Place(d, 62, 0)],
+            new(carrier, 4, [new(Ore, false, 10)]), cfg, Meta, currentOwner: a);
+        Assert.Empty(built.Refusals);
+        var visits = Assert.Single(built.Trips).Visits;
+        Assert.Equal(1ul, visits[0].Character.LocalContentId!.Value); // Starts on currently logged-in A.
+        var visitB = Assert.Single(visits, v => v.Character.LocalContentId == 2ul);
+        Assert.True(visitB is { HandIn.Length: > 0, Local.Length: > 0, HandOut.Length: > 0 }); // B receives, reorganizes and gives in one visit.
+
+        var crash = Directory.CreateDirectory(Path.Combine(dir, "restart")).FullName;
+        CrashAfter(3, crash); // A's hand-out, B's hand-in, B's hand-out: B's own retainer stack is still to come.
+        var paused = await engine.StartAsync(built, cfg);
+        Assert.Equal("Interrupted", paused.State);
+        Assert.Equal([(5ul, 3), (6ul, 3)], engine.Journal().Custody.GroupBy(x => x.Destination.LocalContentId!.Value)
+            .Select(g => (g.Key, g.Sum(x => x.Units))).OrderBy(x => x));
+        Assert.Equal(16, mule.Units);
+
+        follower.Dispose(); follower = Follower(crash); engine = Conductor(crash);
+        var done = await engine.StartAsync(built, cfg);
+        Assert.True(done.State == "Completed", done.Code + ":" + done.Detail);
+        // Every trade happened once, every retainer leg ran once, and every unit is where its line sent it.
+        Assert.Equal((2, 3, 3, 2), (owner.Sends, owner.Receives, mule.Sends, mule.Receives));
+        Assert.Equal((12, 9), (owner.Retrieved, owner.Deposited));
+        Assert.Equal([(2ul, 22ul, 3), (5ul, 52ul, 3), (6ul, 62ul, 3)], Stowed());
+        Assert.Equal((0, 3, 0, 0), (owner.Quantities.GetValueOrDefault(a), owner.Quantities.GetValueOrDefault(b),
+            owner.Quantities.GetValueOrDefault(c), owner.Quantities.GetValueOrDefault(d)));
+        Assert.Equal(10, mule.Units); Assert.Empty(engine.Journal().Custody);
+        Assert.All(done.Lines, l => Assert.Equal(3, l.Moved));
+    }
+
+    // A source with one free bag slot hands out three retainer stacks. The trip is not split for its bags: the conductor
+    // retrieves and hands out one stack at a time at the same bell. Restarted after the first hand-out from the journals
+    // as they were on disk, a resume that re-runs a retrieval or re-plans the split strands units in the source's full
+    // bags or in custody, or sends the carrier on a second trip.
+    [Fact]
+    public async Task TightSourceBagsHandOutInPlaceAndResumeWithoutRetrievingTwice()
+    {
+        owner.Retainers = new() { [(source, 11)] = 9 };
+        owner.Capacity[source] = 1;
+        var built = CourierPlanner.Build(plan, [line],
+            [Place(source, null, 0, free: 1), Place(source, 11, 9, free: 0), Place(destination, null, 0), Place(destination, 22, 0, free: 8)],
+            new(carrier, 4, [new(Ore, false, 10)]), cfg, Meta, currentOwner: source);
+        Assert.Empty(built.Refusals);
+        Assert.Equal(9, Assert.Single(built.Trips).Manifest.Sum(s => s.Units));
+
+        var crash = Directory.CreateDirectory(Path.Combine(dir, "restart")).FullName;
+        CrashAfter(1, crash);
+        var paused = await engine.StartAsync(built, cfg);
+        Assert.Equal("Interrupted", paused.State);
+        Assert.Equal((3, 13), (owner.Retrieved, mule.Units)); // One stack retrieved and handed out; the bags had room for no more.
+
+        follower.Dispose(); follower = Follower(crash); engine = Conductor(crash);
+        var done = await engine.StartAsync(built, cfg);
+        Assert.True(done.State == "Completed", done.Code + ":" + done.Detail);
+        Assert.Equal((3, 1, 9, 9), (owner.Sends, owner.Receives, owner.Retrieved, owner.Deposited));
+        Assert.Equal([(2ul, 22ul, 9)], Stowed());
+        Assert.Equal((0, 0, 10), (owner.Quantities.GetValueOrDefault(source), owner.Quantities.GetValueOrDefault(destination), mule.Units));
+        Assert.Empty(engine.Journal().Custody);
+        Assert.Equal(9, Assert.Single(done.Lines).Moved);
     }
     public void Dispose() { follower.Dispose(); Directory.Delete(dir, true); }
 
@@ -500,12 +592,14 @@ public sealed class CourierRunTests : IDisposable
         public event Action<Guid> StopRequested { add { } remove { } }
         public void Started(CourierProgress p)=>Progress?.Invoke(p);
         public Action? CrashCheckpoint;
-        bool confirmed;
+        // The crash checkpoint fires on the first Status after this many confirmations.
+        public int CrashAfterConfirms = 1;
+        int confirmed;
         public async Task<Result<CourierReceipt>> SendAsync(CourierMessage m, Deadline d)
         {
             Progress?.Invoke(new(m.Run, m.Step, m.Command.ToString())); var result = await Handler(m);
-            if (m.Command == CourierCommand.Status && confirmed && CrashCheckpoint != null) { CrashCheckpoint(); CrashCheckpoint = null; LinkLost?.Invoke(); }
-            if (m.Command == CourierCommand.Confirm) confirmed = true;
+            if (m.Command == CourierCommand.Status && confirmed >= CrashAfterConfirms && CrashCheckpoint != null) { CrashCheckpoint(); CrashCheckpoint = null; LinkLost?.Invoke(); }
+            if (m.Command == CourierCommand.Confirm) confirmed++;
             return result;
         }
     }
@@ -546,7 +640,12 @@ public sealed class CourierRunTests : IDisposable
         public int? PartialGil;
         // One unrelated stack per character, outside every manifest (ordinary play changes it between steps).
         public Dictionary<OwnerScope, BagStock> Other = new();
-        InventoryView View() => new(who, 4, Other.TryGetValue(who, out var other) ? [new(Ore, false, Units), other] : [new(Ore, false, Units)], GilHeld);
+        // Set per character: bag capacity, so free slots shrink as Ore (stacks of 3) fills the bags; otherwise always 4 free.
+        public Dictionary<OwnerScope, int> Capacity = new();
+        // Set: Ore held per (character, retainer); placements then move between these and the bags leg by leg.
+        public Dictionary<(OwnerScope, ulong), int>? Retainers;
+        InventoryView View() => new(who, Capacity.TryGetValue(who, out var cap) ? cap - (Units + 2) / 3 - (Other.ContainsKey(who) ? 1 : 0) : 4,
+            Other.TryGetValue(who, out var other) ? [new(Ore, false, Units), other] : [new(Ore, false, Units)], GilHeld);
         static int GilIn(ImmutableArray<Shipment> m) => m.Where(x => x.IsGil).Sum(x => x.Units);
         static int ItemsIn(ImmutableArray<Shipment> m) => m.Where(x => !x.IsGil).Sum(x => x.Units);
         bool Partial(ImmutableArray<Shipment> m, int sign)
@@ -616,14 +715,28 @@ public sealed class CourierRunTests : IDisposable
         // A failing batch stops after one verified unit, journaled like the coordinator's lines.
         public Task<Result<bool>> MoveBatchAsync(StowagePlan plan,ImmutableArray<Shipment> batch,bool deposit,IDisposable lease,Func<bool> auth,Deadline d,Action<string> recordOperation)
         {
-            Assert.True(auth()); Assert.Equal(plan.Owner, who); Assert.All(batch,s=>Assert.Equal(deposit ? 22ul : 11ul, deposit ? s.To : s.From));
-            var id=Guid.NewGuid().ToString();recordOperation(id);
-            bool fail=FailPlacement==deposit;int n=fail?1:batch.Sum(s=>s.Units),left=n;
-            var lines=deposit
-                ? CourierPlacementBatch.Deposits(batch).Select(r=>(r.Line,r.Item,r.Hq,Units:r.Shipments.Sum(s=>s.Units)))
-                : batch.GroupBy(s=>(s.Item,s.Hq)).Select(g=>(g.First().Line,g.Key.Item,g.Key.Hq,Units:g.Sum(s=>s.Units)));
-            movements[id]=([..lines.Select(l=>{var u=Math.Min(left,l.Units);left-=u;return new PlacementTally(l.Line,l.Item,l.Hq,u);})],
-                fail?OperationStatuses.Failed:OperationStatuses.Succeeded);
+            Assert.True(auth()); Assert.Equal(plan.Owner, who);
+            if(Retainers==null)Assert.All(batch,s=>Assert.Equal(deposit ? 22ul : 11ul, deposit ? s.To : s.From));
+            bool fail=FailPlacement==deposit;int left=fail?1:int.MaxValue,n=0;
+            // One deposit operation over every route; one retrieval operation per source retainer when retainers are modelled.
+            var ops=new List<(Guid Line,uint Item,bool Hq,ulong Retainer,int Units)[]>();
+            if(deposit)ops.Add([..CourierPlacementBatch.Deposits(batch).Select(r=>(r.Line,r.Item,r.Hq,r.To,r.Shipments.Sum(s=>s.Units)))]);
+            else if(Retainers==null)ops.Add([..batch.GroupBy(s=>(s.Item,s.Hq)).Select(g=>(g.First().Line,g.Key.Item,g.Key.Hq,11ul,g.Sum(s=>s.Units)))]);
+            else ops.AddRange(CourierPlacementBatch.Retrievals(batch).Select(src=>src.Shipments.GroupBy(s=>(s.Item,s.Hq))
+                .Select(g=>(g.First().Line,g.Key.Item,g.Key.Hq,src.Retainer,g.Sum(s=>s.Units))).ToArray()));
+            foreach(var op in ops)
+            {
+                var id=Guid.NewGuid().ToString();recordOperation(id);
+                var tallies=new List<PlacementTally>();
+                foreach(var l in op)
+                {
+                    var u=Math.Min(left,l.Units);left-=u;n+=u;
+                    if(Retainers!=null)Retainers[(who,l.Retainer)]=Retainers.GetValueOrDefault((who,l.Retainer))+(deposit?u:-u);
+                    tallies.Add(new(l.Line,l.Item,l.Hq,u));
+                }
+                movements[id]=([..tallies],fail?OperationStatuses.Failed:OperationStatuses.Succeeded);
+                if(fail)break;
+            }
             Quantities[who]=Units+(deposit?-n:n);if(deposit)Deposited+=n;else Retrieved+=n;
             if(fail){FailPlacement=null;return Task.FromResult(Result<bool>.Fail("PlacementStopped","fixture"));}
             return OK(true);

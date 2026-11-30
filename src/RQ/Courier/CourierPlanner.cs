@@ -253,7 +253,23 @@ public sealed record CourierTrip(OwnerScope Source, OwnerScope Destination, Meet
     ImmutableArray<Shipment> Manifest,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ImmutableArray<CourierDropoff> Deliveries = default)
 {
-    internal bool Local => CourierPlanner.Exact(Source, Destination);
+    /// <summary>
+    /// A trip planned as character visits (<see cref="CourierPlanner.Build"/>): each visit is one login at one bell that
+    /// hands the carrier's cargo for that character in, runs its own moves and hands its pickups out. Source/Pickup then
+    /// mirror the first visit, Destination/Dropoff the last, and <see cref="Manifest"/> lists every shipment of the trip
+    /// once. Default (and omitted from the journal) for a trip written before visits, which reads exactly as before.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ImmutableArray<CourierVisit> Visits { get; init; }
+
+    /// <summary>Whether this trip is planned as character visits.</summary>
+    [JsonIgnore]
+    internal bool Visited => !Visits.IsDefaultOrEmpty;
+
+    /// <summary>
+    /// A trip that needs no carrier: one character's own moves, or (planned as visits) visits that hand nothing in or out.
+    /// </summary>
+    internal bool Local => Visited ? Visits.All(v => !v.Carried) : CourierPlanner.Exact(Source, Destination);
 
     /// <summary>Every drop-off of the trip in delivery order: <see cref="Deliveries"/>, or the trip's one destination.</summary>
     public ImmutableArray<CourierDropoff> AllDeliveries() =>
@@ -290,6 +306,26 @@ public sealed record CourierTrip(OwnerScope Source, OwnerScope Destination, Meet
 }
 /// <summary>One drop-off of a trip with several destinations: who receives, where, and the stacks bound for it.</summary>
 public sealed record CourierDropoff(OwnerScope Destination, MeetingBell Dropoff, ImmutableArray<Shipment> Manifest);
+/// <summary>
+/// One login of one character at its meeting bell inside a <see cref="CourierTrip"/>: the carrier's cargo bound for it
+/// (HandIn), its own moves between its containers (Local), and what it gives the carrier (HandOut). The conductor runs
+/// them in the order that keeps the most bag slots free: bag-to-retainer deposits, the hand-in and its deposit,
+/// retainer-to-retainer passes, the retrieval and hand-out, retainer-to-bag stays, then consolidation.
+/// </summary>
+public sealed record CourierVisit(OwnerScope Character, MeetingBell Bell, ImmutableArray<Shipment> HandIn,
+    ImmutableArray<Shipment> Local, ImmutableArray<Shipment> HandOut)
+{
+    /// <summary>Whether the visit trades with the carrier at all; a visit that does not never touches it.</summary>
+    [JsonIgnore]
+    internal bool Carried => !HandIn.IsDefaultOrEmpty || !HandOut.IsDefaultOrEmpty;
+
+    /// <summary>Bag stacks deposited into a retainer: they free bag slots, so they run first.</summary>
+    internal ImmutableArray<Shipment> Deposits => [.. (Local.IsDefault ? [] : Local).Where(s => s.From == null && s.To != null)];
+    /// <summary>Stacks passing from one retainer to another through the bags (net zero bag slots).</summary>
+    internal ImmutableArray<Shipment> Passes => [.. (Local.IsDefault ? [] : Local).Where(s => s.From != null && s.To != null)];
+    /// <summary>Retainer stacks that stay in the bags: they keep their slots, so they run last.</summary>
+    internal ImmutableArray<Shipment> Stays => [.. (Local.IsDefault ? [] : Local).Where(s => s.From != null && s.To == null)];
+}
 public sealed record Refusal(Guid Line, string Name, string Code, string? Source=null, string? Destination=null);
 /// <summary>
 /// Destination-side consolidation for one line: once its units are delivered, gather the item's
@@ -350,14 +386,34 @@ public static class CourierPlanner
     /// <summary>An item's stack size when known, so a line can spill surplus across pools by their room.</summary>
     internal static int? StackSize(ItemMetadata meta) => meta.MaxStackSize is { } size and > 0 and <= int.MaxValue ? (int)size : null;
 
+    /// <summary>
+    /// The bag slots <paramref name="incoming"/> takes once it lands next to <paramref name="existing"/>: per item and
+    /// quality, the units first fill the room left in existing partial stacks and every shipment of the group, then
+    /// take one slot per full stack of what is left. Gil takes no slot.
+    /// </summary>
+    internal static int SlotsAdded(IEnumerable<BagStock>? existing, IEnumerable<Shipment> incoming)
+    {
+        IReadOnlyCollection<BagStock> held = existing is null or ImmutableArray<BagStock> { IsDefault: true } ? Array.Empty<BagStock>()
+            : existing as IReadOnlyCollection<BagStock> ?? existing.ToArray();
+        var slots = 0L;
+        foreach (var group in incoming.Where(s => !s.IsGil && s.Units > 0).GroupBy(s => (s.Item, s.Hq)))
+        {
+            long size = Math.Max(1, group.Max(s => s.StackSize));
+            var units = group.Sum(s => (long)s.Units);
+            var room = held.Where(b => b.ItemId == group.Key.Item && b.Hq == group.Key.Hq && b.Units > 0).Sum(b => (size - b.Units % size) % size);
+            slots += (Math.Max(0L, units - room) + size - 1) / size;
+        }
+        return (int)Math.Min(int.MaxValue, slots);
+    }
+
     // Owner locations must belong to the authenticated service-account roster; omit unknown containers.
     // Each line's moves come from its distribution (see CourierDistribution); the first refusal of any
     // of a line's moves refuses the whole line, so a line runs every move it solved or none of them.
+    // currentOwner, when known, is the character logged in now: the run starts there whenever it has work ready.
     public static CourierPlan Build(StowagePlan plan, IEnumerable<TargetPlanItem> rules,
         IReadOnlyList<CourierLocation> locations, InventoryView? carrier, CourierSettings settings,
-        Func<uint, ItemMetadata> metadata, int? testSlotCap = null, Func<uint, uint>? worldRegion = null)
+        Func<uint, ItemMetadata> metadata, int? testSlotCap = null, Func<uint, uint>? worldRegion = null, OwnerScope? currentOwner = null)
     {
-        var trips = ImmutableArray.CreateBuilder<CourierTrip>();
         var refusals = ImmutableArray.CreateBuilder<Refusal>();
         var uniqueDestinations = new HashSet<(ulong?, uint)>();
         var stock = locations.ToDictionary(x => (x.Character.LocalContentId, x.Retainer), x => x.Inventory.Stock.ToList());
@@ -481,70 +537,202 @@ public static class CourierPlanner
             uniqueDestinations.UnionWith(lineUnique);
         }
 
-        // Destination bag slots do not shorten a trip: the conductor splits the hand-in into batches that
-        // each fit and are stowed before the next, which beats an extra round trip. It still needs one slot.
-        // Stacks already in the source's bags take no source slot; only retainer-sourced ones are retrieved into it.
-        int CarrierCap(OwnerScope dst) => (At(dst, null)?.Inventory.FreeSlots ?? 0) <= 0 ? 0 : Math.Min(testSlotCap ?? int.MaxValue, carrier?.FreeSlots ?? 0);
-        int SourceCap(OwnerScope src) => At(src, null)?.Inventory.FreeSlots ?? 0;
-        // A same-character group has no carrier: retainer stacks bound for the bags keep their slots, and
-        // stacks passing from one retainer to another need one free slot, which they hand back before
-        // any bag-bound stack is retrieved (they run first).
+        // Bag slots count merged stacks: units first fill the room partial stacks of the same item leave (SlotsAdded).
+        // Destination bag slots do not shorten a trip: the conductor splits the hand-in into batches that each fit and
+        // are stowed before the next, which beats an extra round trip. It still needs room for one. Source bag slots
+        // do not shorten one either: the conductor retrieves and hands out in batches at the source's bell. Stacks
+        // already in the source's bags take no source slot; only retainer-sourced ones are retrieved into it.
+        var carrierFree = Math.Min(testSlotCap ?? int.MaxValue, carrier?.FreeSlots ?? 0);
+        InventoryView? Bags(OwnerScope who) => At(who, null)?.Inventory;
         static bool Stays(Shipment s) => s.From != null && s.To == null;
         static bool Passes(Shipment s) => s.From != null && s.To != null;
         foreach (var (src, dst, stacks) in groups)
         {
-            var carrierCap = CarrierCap(dst);
-            var sourceCap = SourceCap(src);
-            var full = Exact(src, dst)
-                ? stacks.Count(Stays) > sourceCap || stacks.Any(Passes) && sourceCap <= 0
-                    ? stacks.Where(s => s.From != null) : []
-                : stacks.Where(s => !s.IsGil && (carrierCap <= 0 || s.From != null && sourceCap <= 0));
+            var source = Bags(src);
+            var sourceFree = source?.FreeSlots ?? 0;
+            IEnumerable<Shipment> full;
+            if (Exact(src, dst))
+            {
+                // A same-character group has no carrier: retainer stacks bound for the bags keep their slots, and each
+                // stack passing from one retainer to another needs room for itself while it passes through the bags.
+                var tight = SlotsAdded(source?.Stock, stacks.Where(Stays)) > sourceFree
+                    || stacks.Where(Passes).Any(s => SlotsAdded(source?.Stock, [s]) > sourceFree);
+                full = tight ? stacks.Where(s => s.From != null) : [];
+            }
+            else
+            {
+                var target = Bags(dst);
+                var items = stacks.Where(s => !s.IsGil).ToList();
+                var destinationRoom = (target?.FreeSlots ?? 0) > 0 || SlotsAdded(target?.Stock, items) == 0;
+                var carrierRoom = carrierFree > 0 || SlotsAdded(carrier?.Stock, items) == 0;
+                var sourceRoom = sourceFree > 0 || SlotsAdded(source?.Stock, items.Where(s => s.From != null)) == 0;
+                full = items.Where(s => !destinationRoom || !carrierRoom || s.From != null && !sourceRoom);
+            }
             foreach (var s in full.DistinctBy(s => s.Line))
                 if (refusals.All(f => f.Line != s.Line))
                     refusals.Add(new(s.Line, s.Name, "BagSlotLimit", src.CharacterName, dst.CharacterName));
         }
+        // A relay visit hands in bag-bound cargo before retrieving local moves or outgoing retainer stacks: ensure those
+        // retained bag-bound stacks leave room for any local stays, passes, or outgoing retrievals on the same character.
+        var preRefused = refusals.Select(f => f.Line).ToHashSet();
+        var preLive = groups.SelectMany(g => g.Stacks).Where(s => !preRefused.Contains(s.Line)).ToList();
+        foreach (var who in preLive.Select(s => s.Destination).DistinctBy(c => c.LocalContentId))
+        {
+            var inboundToBags = preLive.Where(s => !s.IsGil && !Exact(s.Source, s.Destination) && Exact(s.Destination, who) && s.To == null).ToList();
+            if (inboundToBags.Count == 0) continue;
+            var bags = Bags(who);
+            var free = bags?.FreeSlots ?? 0;
+            var localMoves = preLive.Where(s => Exact(s.Source, who) && Exact(s.Destination, who)).ToList();
+            var outgoingRetainer = preLive.Where(s => !s.IsGil && Exact(s.Source, who) && !Exact(s.Destination, who) && s.From != null).ToList();
+            var stays = localMoves.Where(Stays).ToList();
+            var passes = localMoves.Where(Passes).ToList();
+            var afterInbound = free - SlotsAdded(bags?.Stock, inboundToBags);
+            var badLines = new List<Shipment>();
+            if (SlotsAdded(bags?.Stock, inboundToBags.Concat(stays)) > free)
+                badLines.AddRange(stays);
+            if (afterInbound <= 0)
+            {
+                badLines.AddRange(passes.Where(s => SlotsAdded(bags?.Stock, inboundToBags.Append(s)) > free));
+                badLines.AddRange(outgoingRetainer.Where(s => SlotsAdded(bags?.Stock, inboundToBags.Append(s)) > free));
+            }
+            foreach (var s in badLines.DistinctBy(s => s.Line))
+                if (refusals.All(f => f.Line != s.Line))
+                    refusals.Add(new(s.Line, s.Name, "BagSlotLimit", s.Source.CharacterName, s.Destination.CharacterName));
+        }
         var refused = refusals.Select(f => f.Line).ToHashSet();
-        var locals = new List<(OwnerScope Who, List<CourierTrip> Trips)>();
-        foreach (var (src, dst, stacks) in groups)
-        {
-            var pickup = settings.Bells[src.LocalContentId ?? 0];
-            var drop = settings.Bells[dst.LocalContentId ?? 0];
-            var live = stacks.Where(s => !refused.Contains(s.Line)).ToList();
-            if (!Exact(src, dst))
-            {
-                foreach (var batch in Pack(live, CarrierCap(dst), SourceCap(src)))
-                    trips.Add(new(src, dst, pickup, drop, batch));
-                continue;
-            }
-            // Stacks passing between retainers go first, while the most bag slots are free.
-            live = [.. live.Where(Passes), .. live.Where(Stays), .. live.Where(s => s.From == null)];
-            locals.Add((src, [.. Pack(live, int.MaxValue, SourceCap(src)).Select(batch => new CourierTrip(src, dst, pickup, drop, batch))]));
-        }
-        // A character's own moves run while the owner is already there: right after the last hand-in it
-        // receives (once that custody is stowed), else right before the first hand-out it gives, else after
-        // every trip. They never run inside a trade, so its own moves and a trade's stacks never share its bags.
-        foreach (var (who, own) in locals)
-        {
-            int received = -1, given = -1;
-            for (var i = 0; i < trips.Count; i++)
-            {
-                if (trips[i].Local) continue;
-                if (Exact(trips[i].Destination, who)) received = i;
-                if (given < 0 && Exact(trips[i].Source, who)) given = i;
-            }
-            trips.InsertRange(received >= 0 ? received + 1 : given >= 0 ? given : trips.Count, own);
-        }
-        return new(plan.Id, plan.Revision, trips.ToImmutable(), refusals.ToImmutable());
+        var live = groups.SelectMany(g => g.Stacks).Where(s => !refused.Contains(s.Line)).ToList();
+        var unique = live.Select(s => s.Item).Distinct().Where(item => item != GilItemId && metadata(item).IsUnique == true).ToHashSet();
+        var trips = Schedule(live, carrier, carrierFree, unique, who => settings.Bells[who.LocalContentId ?? 0], currentOwner);
+        return new(plan.Id, plan.Revision, [.. trips], refusals.ToImmutable());
     }
 
     /// <summary>
-    /// Packs stacks into trips of at most <paramref name="carrierCap"/> stacks, of which at most
-    /// <paramref name="sourceCap"/> come from a retainer (stacks already in the source's bags take no
-    /// source slot). Each trip takes retainer stacks first, then fills with bag stacks; stacks keep their
-    /// order within a trip. Both caps must be positive when any stack needs them. Gil takes no slot on any
-    /// side: it rides with the first trip, and a gil-only manifest needs no free slot at all.
+    /// Orders shipments into character visits (<see cref="CourierVisit"/>) and the visits into trips. The run starts on
+    /// <paramref name="currentOwner"/> whenever it has work ready, then loads the carrier as early as it can: while a
+    /// remaining pickup fits beside the carrier's cargo it visits a giver, otherwise it unloads at a receiver. Characters
+    /// whose own inbound is already all loaded go first, so a relay receives, reorganizes and gives in one visit. Each
+    /// character's own moves join its last receiving visit (its first visit when it receives nothing); characters with
+    /// only their own moves share one carrierless trip at the end. A trip closes once the carrier's cargo is all
+    /// delivered. The carrier never holds more merged stacks than its free slots, a unique item twice, or more gil than
+    /// the cap; the source's bags never split a trip (the conductor batches the retrieval at its bell).
     /// </summary>
-    internal static IEnumerable<ImmutableArray<Shipment>> Pack(IReadOnlyList<Shipment> stacks, int carrierCap, int sourceCap)
+    private static List<CourierTrip> Schedule(List<Shipment> live, InventoryView? carrier, int carrierFree, HashSet<uint> unique,
+        Func<OwnerScope, MeetingBell> bell, OwnerScope? currentOwner)
+    {
+        // Characters by first appearance: the deterministic plan order every remaining tie falls back on.
+        var people = new List<OwnerScope>();
+        int Person(OwnerScope who)
+        {
+            for (var i = 0; i < people.Count; i++)
+                if (Exact(people[i], who)) return i;
+            people.Add(who);
+            return people.Count - 1;
+        }
+        var carried = new List<(Shipment Stack, int From, int To)>();
+        var locals = new Dictionary<int, List<Shipment>>();
+        foreach (var s in live)
+        {
+            int from = Person(s.Source), to = Person(s.Destination);
+            if (from != to) carried.Add((s, from, to));
+            else if (locals.TryGetValue(from, out var own)) own.Add(s);
+            else locals[from] = [s];
+        }
+        var receivers = carried.Select(c => c.To).ToHashSet();
+        var pending = Enumerable.Range(0, carried.Count).ToList();
+        var custody = new List<int>();
+        var trips = new List<CourierTrip>();
+        var visits = new List<CourierVisit>();
+        var visited = new HashSet<int>();
+        int? start = currentOwner is null ? null : people.FindIndex(p => Exact(p, currentOwner)) is var found and >= 0 ? found : null;
+        var active = start;
+        ImmutableArray<BagStock> stock = carrier is { Stock.IsDefault: false } ? carrier.Stock : [];
+        var carrierGil = (long)(carrier?.Gil ?? 0);
+        // Why a cargo does not fit the carrier: 0 it fits, 1 merged stacks past its free slots, 2 a unique item twice or past the gil cap.
+        int Misfit(IEnumerable<int> load)
+        {
+            var stacks = load.Select(i => carried[i].Stack).ToList();
+            if (SlotsAdded(stock, stacks) > carrierFree) return 1;
+            if (carrierGil + stacks.Where(s => s.IsGil).Sum(s => (long)s.Units) > GilCap) return 2;
+            return stacks.Where(s => unique.Contains(s.Item)).GroupBy(s => s.Item)
+                .Any(g => g.Sum(s => (long)s.Units) + stock.Where(b => b.ItemId == g.Key).Sum(b => (long)b.Units) > 1) ? 2 : 0;
+        }
+        // What a visit to `who` loads once its own cargo is unloaded: its pickups in plan order, stopping at the first
+        // that needs a slot the carrier lacks and skipping one that collides on a unique item or the gil cap.
+        List<int> Load(int who, bool force)
+        {
+            var kept = custody.Where(i => carried[i].To != who).ToList();
+            var load = new List<int>();
+            foreach (var i in pending)
+            {
+                if (carried[i].From != who) continue;
+                var misfit = Misfit(kept.Concat(load).Append(i));
+                if (misfit == 1) break;
+                if (misfit == 0) load.Add(i);
+            }
+            // An empty carrier still takes one: the conductor's fresh checks refuse it there when it truly cannot.
+            if (load.Count == 0 && force && kept.Count == 0 && pending.FirstOrDefault(i => carried[i].From == who, -1) is var first and >= 0)
+                load.Add(first);
+            return load;
+        }
+        bool Inbound(int who) => pending.Any(i => carried[i].To == who);
+        bool Holding(int who) => custody.Any(i => carried[i].To == who);
+        bool Gives(int who) => pending.Any(i => carried[i].From == who);
+        void Visit(int who, bool force)
+        {
+            var handIn = custody.Where(i => carried[i].To == who).ToList();
+            var handOut = Load(who, force);
+            custody.RemoveAll(handIn.Contains);
+            pending.RemoveAll(handOut.Contains);
+            custody.AddRange(handOut);
+            ImmutableArray<Shipment> own = [];
+            if (locals.TryGetValue(who, out var moves) && (receivers.Contains(who) ? !Inbound(who) && !Holding(who) : !visited.Contains(who)))
+            {
+                own = [.. moves];
+                locals.Remove(who);
+            }
+            visited.Add(who);
+            active = who;
+            visits.Add(new(people[who], bell(people[who]), [.. handIn.Select(i => carried[i].Stack)], own, [.. handOut.Select(i => carried[i].Stack)]));
+        }
+        void Close()
+        {
+            if (visits.Count == 0) return;
+            // Every shipment once: a carried one is handed out and in within the same trip, so its hand-out lists it.
+            trips.Add(new(visits[0].Character, visits[^1].Character, visits[0].Bell, visits[^1].Bell,
+                [.. visits.SelectMany(v => v.HandOut.Concat(v.Local))]) { Visits = [.. visits] });
+            visits.Clear();
+        }
+        // The character logged in now goes first when it gives, or when it has only its own moves and nothing coming in.
+        if (start is { } here && (Gives(here) || locals.ContainsKey(here) && !receivers.Contains(here)))
+            Visit(here, force: true);
+        while (pending.Count > 0 || custody.Count > 0)
+        {
+            int? next = null;
+            var givers = Enumerable.Range(0, people.Count).Where(p => Load(p, false).Count > 0).ToList();
+            if (givers.Count > 0)
+                next = givers.OrderBy(p => Inbound(p) ? 1 : 0).ThenBy(p => p == active ? 0 : 1).ThenBy(p => Holding(p) ? 0 : 1).ThenBy(p => p).First();
+            else if (custody.Count > 0)
+                next = custody.Select(i => carried[i].To).Distinct().OrderBy(p => Inbound(p) ? 1 : 0).ThenBy(p => Gives(p) ? 0 : 1).ThenBy(p => p).First();
+            Visit(next ?? carried[pending[0]].From, force: next == null);
+            if (custody.Count == 0) Close();
+        }
+        // Characters with only their own moves: one carrierless trip (with the logged-in one's own visit when it is still open).
+        foreach (var who in locals.Keys.OrderBy(p => p == start ? 0 : 1).ThenBy(p => p).ToList())
+            Visit(who, force: false);
+        Close();
+        return trips;
+    }
+
+    /// <summary>
+    /// Packs stacks into trips whose stacks take at most <paramref name="carrierCap"/> new carrier slots, of which the
+    /// retainer stacks take at most <paramref name="sourceCap"/> new source slots (stacks already in the source's bags
+    /// take none). Slots count merged stacks beside <paramref name="carrierStock"/> and <paramref name="sourceStock"/>
+    /// (see <see cref="SlotsAdded"/>). Each trip takes retainer stacks first, then fills with bag stacks; stacks keep
+    /// their order within a trip. Each cap must be positive when some stack needs a new slot on that side. Gil takes
+    /// no slot on any side: it rides with the first trip, and a gil-only manifest needs no free slot at all.
+    /// </summary>
+    internal static IEnumerable<ImmutableArray<Shipment>> Pack(IReadOnlyList<Shipment> stacks, int carrierCap, int sourceCap,
+        IReadOnlyCollection<BagStock>? carrierStock = null, IReadOnlyCollection<BagStock>? sourceStock = null)
     {
         if (stacks.Count == 0) yield break;
         var gil = Enumerable.Range(0, stacks.Count).Where(i => stacks[i].IsGil).ToList();
@@ -553,7 +741,9 @@ public static class CourierPlanner
             yield return [.. stacks];
             yield break;
         }
-        if (carrierCap <= 0 || sourceCap <= 0 && stacks.Any(s => s.From != null))
+        // A side with no free slot is only a problem when some stack needs a new slot there (merging into a partial
+        // stack needs none).
+        if (carrierCap <= 0 && SlotsAdded(carrierStock, stacks) > 0 || sourceCap <= 0 && SlotsAdded(sourceStock, stacks.Where(s => s.From != null)) > 0)
             throw new ArgumentOutOfRangeException(nameof(carrierCap), "No bag slot for the stacks.");
         var retained = new Queue<int>(Enumerable.Range(0, stacks.Count).Where(i => !stacks[i].IsGil && stacks[i].From != null));
         var bagged = new Queue<int>(Enumerable.Range(0, stacks.Count).Where(i => !stacks[i].IsGil && stacks[i].From == null));
@@ -561,9 +751,21 @@ public static class CourierPlanner
         {
             var take = new List<int>(gil);
             gil.Clear();
-            var slots = take.Count;
-            while (retained.Count > 0 && take.Count - slots < Math.Min(carrierCap, sourceCap)) take.Add(retained.Dequeue());
-            while (bagged.Count > 0 && take.Count - slots < carrierCap) take.Add(bagged.Dequeue());
+            var items = new List<Shipment>();
+            var fromRetainers = new List<Shipment>();
+            bool CarrierFits(Shipment s) => SlotsAdded(carrierStock, items.Append(s)) <= carrierCap;
+            // A single stack always fits empty bags with a slot free; it is taken even if a stack's size were misreported.
+            while (retained.Count > 0 && (items.Count == 0 ||
+                       CarrierFits(stacks[retained.Peek()]) && SlotsAdded(sourceStock, fromRetainers.Append(stacks[retained.Peek()])) <= sourceCap))
+            {
+                var i = retained.Dequeue();
+                take.Add(i); items.Add(stacks[i]); fromRetainers.Add(stacks[i]);
+            }
+            while (bagged.Count > 0 && (items.Count == 0 || CarrierFits(stacks[bagged.Peek()])))
+            {
+                var i = bagged.Dequeue();
+                take.Add(i); items.Add(stacks[i]);
+            }
             take.Sort();
             yield return [.. take.Select(i => stacks[i])];
         }

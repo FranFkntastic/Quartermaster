@@ -594,7 +594,7 @@ public sealed class CourierSession
             var carrier = peers.FirstOrDefault(peer => CourierPlanner.Exact(peer.Character, settings.Carrier))?.Bags;
             try
             {
-                built = CourierPlanner.Build(stowagePlan, rules, Locations(runtime), carrier, settings, metadata, testSlotCap, WorldRegion);
+                built = CourierPlanner.Build(stowagePlan, rules, Locations(runtime), carrier, settings, metadata, testSlotCap, WorldRegion, runtime.Owner);
             }
             catch (Exception exception)
             {
