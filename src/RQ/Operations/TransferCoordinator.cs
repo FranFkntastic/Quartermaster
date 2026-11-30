@@ -740,14 +740,16 @@ public sealed partial class TransferCoordinator : IRetrievalOperationExecutor
                                 {
                                     var item = await DiagnoseMutationAsync(operationId, "Deposit", itemName, candidate.RetainerName,
                                         () => driver.DepositAsync(currentStack, quantity, mutationToken)).ConfigureAwait(false);
-                                    // The game occasionally drops a deposit after a retainer opens: the verifier saw no
-                                    // movement on either side through its window, settle and late tail. While the source
-                                    // slot proves untouched, retry: once for any move, and up to three times for a
-                                    // whole-stack move, which an earlier dispatch can never move twice. Retries stay under
-                                    // this mutation's marker. Exhausted retries with an untouched slot moved nothing.
+                                    // The game occasionally ignores a deposit mid-session, typically the first stack of an
+                                    // item the retainer does not hold yet: no movement on either side and no inventory events.
+                                    // Franthropy reports that as DepositNotAccepted (early exit) or VerificationWindowExpired
+                                    // (full window). While the source slot proves untouched, retry: once for any move, and up
+                                    // to three times for a whole-stack move, which an earlier dispatch can never move twice.
+                                    // Retries stay under this mutation's marker. Exhausted retries with an untouched slot
+                                    // moved nothing.
                                     var zeroMovementRetries = 0;
                                     var zeroMovementRetryLimit = quantity >= currentStack.Quantity ? 3 : 1;
-                                    while (!item.Success && item.Transferred == 0 && item.Code == "VerificationWindowExpired" &&
+                                    while (!item.Success && item.Transferred == 0 && IsZeroMovementDepositCode(item.Code) &&
                                            (await driver.ScanPlayerInventoryAsync(new HashSet<uint> { stack.ItemId }, mutationToken).ConfigureAwait(false))
                                                .Any(live => live.Container == currentStack.Container && live.SlotIndex == currentStack.SlotIndex &&
                                                    live.ItemId == currentStack.ItemId && live.IsHighQuality == currentStack.IsHighQuality &&
@@ -760,7 +762,7 @@ public sealed partial class TransferCoordinator : IRetrievalOperationExecutor
                                             break;
                                         }
                                         zeroMovementRetries++;
-                                        var retried = $"Deposit {itemName} at {candidate.RetainerName} moved nothing and its source slot is untouched; retry {zeroMovementRetries} of {zeroMovementRetryLimit}. {item.Code}: {item.Message}";
+                                        var retried = $"Deposit {itemName} at {candidate.RetainerName} moved nothing and its source slot is untouched; retry {zeroMovementRetries} of {zeroMovementRetryLimit} after {item.Code}. {item.Message}";
                                         warning?.Invoke(retried);
                                         journal.RecordWarning(operationId, "DepositZeroMovementRetried", retried);
                                         await Task.Delay(zeroMovementRetries == 1 ? 250 : 1_000, mutationToken).ConfigureAwait(false);
@@ -1126,6 +1128,11 @@ public sealed partial class TransferCoordinator : IRetrievalOperationExecutor
 
     /// <summary>Deposit result code: every zero-movement retry missed and the source slot stayed untouched, so nothing moved.</summary>
     public const string DepositZeroMovementCode = "DepositZeroMovement";
+
+    /// <summary>Franthropy deposit verdicts that mean no movement was observed: DepositNotAccepted is the
+    /// early never-accepted exit, VerificationWindowExpired the full-window one. Callers still prove the
+    /// source slot untouched before treating either as moved-nothing.</summary>
+    public static bool IsZeroMovementDepositCode(string code) => code is "DepositNotAccepted" or "VerificationWindowExpired";
 
     /// <summary>Allowed retainers per retrieval key; a key with any unrestricted line is unrestricted.</summary>
     private static Dictionary<string, HashSet<ulong>> SourceRestrictionsByKey(IEnumerable<OperationLine> lines) =>
