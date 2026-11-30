@@ -383,7 +383,9 @@ internal sealed class ListingWorkspace
         var spacing = ImGui.GetStyle().ItemSpacing.X;
         var strip = ListableCharacters(runtime).Count > 0 || SupplyCharacters(runtime).Count > 0;
         var samples = TerraceSamples(draft);
-        var terracing = "Terracing: " + TerraceEditor.Summary(draft.DefaultTerrace, samples[0].Floor, samples[0].Slots);
+        var terracing = "Terracing: " + (samples.Count > 0
+            ? TerraceEditor.Summary(draft.DefaultTerrace, samples[0].Floor, samples[0].Slots)
+            : TerraceEditor.Summary(draft.DefaultTerrace, 0, 0));
         var avail = ImGui.GetContentRegionAvail().X - DalamudUiLayout.ButtonWidth(menuLabel) - spacing
             - TerraceEditor.CaretButtonWidth(terracing) - spacing;
         var width = strip ? Math.Clamp(avail * .3f, 120f, 240f) : Math.Max(120f, avail);
@@ -400,7 +402,7 @@ internal sealed class ListingWorkspace
 
     /// <summary>
     /// The items the plan default's preview shows: the two highest-Floor planned items with the largest per-character
-    /// Surface each, else an 800k and a 180k example of 20 slots.
+    /// Surface each. Empty while the plan prices nothing.
     /// </summary>
     private static IReadOnlyList<(string Name, int Floor, int Slots)> TerraceSamples(ListingPlanDraft draft)
     {
@@ -409,7 +411,7 @@ internal sealed class ListingWorkspace
             .Select(g => (Name: g.First().ItemName, Floor: g.Min(a => a.UnitPrice),
                 Slots: g.GroupBy(a => a.EffectiveOwner(draft.Owner).LocalContentId ?? 0).Max(c => c.Sum(a => a.ListingCount))))
             .OrderByDescending(item => item.Floor).Take(2).ToArray();
-        return items.Length > 0 ? items : [("800k", 800_000, 20), ("180k", 180_000, 20)];
+        return items;
     }
 
     /// <summary>Whether any character of the plan lists one item on two or more retainers (Layout applies).</summary>
@@ -430,15 +432,20 @@ internal sealed class ListingWorkspace
         if (TerraceEditor.CaretButton("RQPlanTerracingPill", label, open)) openPlanTerracing = true;
         registry.RegisterLastItem("quartermaster.listings.plan.terracing", "Open the plan's default terracing",
             AgentBridgeUiControlKind.Reveal, true, open, label, () => openPlanTerracing = true);
+        var below = new Vector2(ImGui.GetItemRectMax().X, ImGui.GetItemRectMax().Y + 2);
         if (openPlanTerracing) { ImGui.OpenPopup("RQPlanTerracing"); openPlanTerracing = false; }
+        // Hangs under the pill, right edges aligned, so the pill stays readable while its popover is open.
+        if (ImGui.IsPopupOpen("RQPlanTerracing")) ImGui.SetNextWindowPos(below, ImGuiCond.Always, new Vector2(1, 0));
         if (!DalamudOwnedPopup.BeginOpaquePopup("RQPlanTerracing")) return;
         try
         {
-            var anchor = samples[0];
+            // With nothing priced yet the fields still relate to each other (percent of any Floor, no Surface limit),
+            // but there are no slots to count under the curve.
+            var anchor = samples.Count > 0 ? samples[0] : (Name: string.Empty, Floor: 1_000_000, Slots: PriceTerraceSpec.MaxTerraces);
             planTerraceEditor.Sync(draft.PlanId, draft.DefaultTerrace, spec => session.SetDefaultTerrace(spec), anchor.Floor, anchor.Slots);
             planTerraceEditor.DrawFields(registry);
             var n = planTerraceEditor.Resolution.Terraces;
-            planTerraceEditor.DrawShape(n, anchor.Slots, 300, registry);
+            planTerraceEditor.DrawShape(n, samples.Count > 0 ? anchor.Slots : 0, 300, registry);
             if (n > 1) planTerraceEditor.DrawRoundingAndLayout(LayoutApplies(draft), registry);
             var spec = session.Draft?.DefaultTerrace;
             foreach (var (name, floor, slots) in samples)
