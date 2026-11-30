@@ -112,7 +112,8 @@ public sealed class Plugin : IDalamudPlugin
         IObjectTable objects,
         ITargetManager targets,
         ISigScanner sigScanner,
-        IGameInteropProvider gameInterop)
+        IGameInteropProvider gameInterop,
+        IChatGui chatGui)
     {
         this.pluginInterface = pluginInterface;
         this.commands = commands;
@@ -215,7 +216,7 @@ public sealed class Plugin : IDalamudPlugin
         // Keep retrieval verification bound to the exact inventory changes emitted
         // while its native command is in flight; this survives retainer slot compaction.
         var retainerSession = new DalamudRetainerAutomationSession(
-            framework, gameGui, dataManager, log, objects, targets, sigScanner, gameInventory);
+            framework, gameGui, dataManager, log, objects, targets, sigScanner, gameInventory, chatGui);
         var autoRetainerIpc = new DalamudAutoRetainerIpc(pluginInterface);
         retainerRefresh = new(framework, log, cache, state, retainerSession, captureSessions, autoRetainerIpc, automation, CurrentOwner);
         journal = new OperationJournal(state);
