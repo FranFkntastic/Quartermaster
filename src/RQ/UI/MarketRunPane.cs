@@ -783,6 +783,20 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         ListingRetainerRow? Selected, HashSet<(uint ItemId, ItemQualityPolicy Quality)> NoProject, RowLayout Layout,
         float ListedBar, bool ShowListed, bool ShowGoesTo, float Width, Vector2 PaneClipMin, Vector2 PaneClipMax);
 
+    /// <summary>
+    /// A terraced item's planned price span, <c>800,000–920,000 · 4 terraces</c> (terraces per character); null when the
+    /// item has one planned price.
+    /// </summary>
+    private static string? PriceSpan(ListingPlanDraft draft, MarketRunItem item)
+    {
+        var planned = draft.Assignments.Where(a => a.ItemId == item.ItemId && a.Quality == item.Quality && a.Enabled &&
+            a.ListingCount > 0 && a.UnitPrice > 0).ToArray();
+        if (planned.Select(a => a.UnitPrice).Distinct().Skip(1).FirstOrDefault() == 0) return null;
+        var terraces = planned.GroupBy(a => a.EffectiveOwner(draft.Owner).LocalContentId ?? 0)
+            .Max(c => c.Select(a => a.UnitPrice).Distinct().Count());
+        return $"{planned.Min(a => a.UnitPrice):N0}–{planned.Max(a => a.UnitPrice):N0}" + (terraces > 1 ? $" · {terraces} terraces" : "");
+    }
+
     private void DrawRow(MarketRunItem item, TableRows rows)
     {
         var (runtime, session, draft, selected, noProject, layout, listedBar, showListed, showGoesTo, width, paneClipMin, paneClipMax) = rows;
@@ -795,8 +809,13 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         ImGui.AlignTextToFramePadding();
         var open = ImGui.TreeNodeEx(label + "###item", ImGuiTreeNodeFlags.NoTreePushOnOpen | ImGuiTreeNodeFlags.SpanAvailWidth);
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right)) OpenItem?.Invoke(item.ItemId);
-        if (ImGui.IsItemHovered() && ImGui.CalcTextSize(label).X + ImGui.GetTreeNodeToLabelSpacing() > ImGui.GetItemRectSize().X)
-            ImGui.SetTooltip(label);
+        if (ImGui.IsItemHovered())
+        {
+            var truncated = ImGui.CalcTextSize(label).X + ImGui.GetTreeNodeToLabelSpacing() > ImGui.GetItemRectSize().X;
+            var span = PriceSpan(draft, item);
+            if (truncated || span is not null)
+                ImGui.SetTooltip(truncated && span is not null ? $"{label}\n{span}" : span ?? label);
+        }
         if (showListed) { ImGui.TableNextColumn(); DrawListed(item, listedBar); }
         ImGui.TableNextColumn();
         var reserve = draft.Reserves.FirstOrDefault(r => r.ItemId == item.ItemId && r.Quality == item.Quality);

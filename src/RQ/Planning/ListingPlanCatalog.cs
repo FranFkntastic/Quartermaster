@@ -19,6 +19,12 @@ public sealed class ListingPlanDraft
     public List<ListingReserveRule> BaselineReserves { get; set; } = [];
     public List<OwnerScope> SupplySources { get; set; } = [];
     public List<OwnerScope> BaselineSupplySources { get; set; } = [];
+    /// <summary>The plan's default terracing (null is Flat); one plan-level value for dirty tracking and merges.</summary>
+    public PriceTerraceSpec? DefaultTerrace { get; set; }
+    public PriceTerraceSpec? BaselineDefaultTerrace { get; set; }
+    /// <summary>Per-item terracing overrides; one plan-level value for dirty tracking and merges.</summary>
+    public List<ListingItemTerraceOverride> ItemTerraces { get; set; } = [];
+    public List<ListingItemTerraceOverride> BaselineItemTerraces { get; set; } = [];
     public IReadOnlyList<ulong> IncompleteListingRetainerIds { get; init; } = [];
 }
 
@@ -178,6 +184,8 @@ public static class ListingPlanCatalog
             Assignments = source.Assignments.Select(assignment => { var copy = Copy(assignment); copy.Id = Guid.NewGuid(); return copy; }).ToList(),
             Reserves = source.Reserves.Select(reserve => { var copy = Copy(reserve); copy.Id = Guid.NewGuid(); return copy; }).ToList(),
             SupplySources = CopySupplySources(source.SupplySources),
+            DefaultTerrace = PriceTerraceSpec.CopyOf(source.DefaultTerrace),
+            ItemTerraces = CopyItemTerraces(source.ItemTerraces),
         };
         state.ListingPlans.Add(plan);
         state.Schema = "gooseworks-quartermaster-state/v5";
@@ -274,6 +282,10 @@ public static class ListingPlanCatalog
                 BaselineReserves = reserves.Select(Copy).ToList(),
                 SupplySources = CopySupplySources(existing.SupplySources),
                 BaselineSupplySources = CopySupplySources(existing.SupplySources),
+                DefaultTerrace = PriceTerraceSpec.CopyOf(existing.DefaultTerrace),
+                BaselineDefaultTerrace = PriceTerraceSpec.CopyOf(existing.DefaultTerrace),
+                ItemTerraces = CopyItemTerraces(existing.ItemTerraces),
+                BaselineItemTerraces = CopyItemTerraces(existing.ItemTerraces),
                 IncompleteListingRetainerIds = incomplete,
             };
         }
@@ -327,6 +339,8 @@ public static class ListingPlanCatalog
         IReadOnlyList<ListingPlanAssignment> candidate;
         IReadOnlyList<ListingReserveRule> candidateReserves;
         List<OwnerScope> candidateSources;
+        PriceTerraceSpec? candidateDefault;
+        List<ListingItemTerraceOverride> candidateTerraces;
         var didMerge = false;
         if (draft.IsNew)
         {
@@ -338,6 +352,8 @@ public static class ListingPlanCatalog
             candidate = draft.Assignments.Select(Copy).ToArray();
             candidateReserves = draft.Reserves.Select(Copy).ToArray();
             candidateSources = CopySupplySources(draft.SupplySources);
+            candidateDefault = PriceTerraceSpec.CopyOf(draft.DefaultTerrace);
+            candidateTerraces = CopyItemTerraces(draft.ItemTerraces);
         }
         else
         {
@@ -352,6 +368,10 @@ public static class ListingPlanCatalog
                 candidate = MergeAssignments(draft.BaselineAssignments, draft.Assignments, plan.Assignments, conflicts);
                 candidateReserves = MergeReserves(draft.BaselineReserves, draft.Reserves, plan.Reserves, conflicts);
                 candidateSources = MergeSupplySources(draft.BaselineSupplySources, draft.SupplySources, plan.SupplySources, plan.Id, conflicts);
+                candidateDefault = MergeValue(draft.BaselineDefaultTerrace, draft.DefaultTerrace, plan.DefaultTerrace, PriceTerraceSpec.Same,
+                    PriceTerraceSpec.CopyOf, plan.Id, nameof(ListingPlan.DefaultTerrace), "Default terracing", conflicts);
+                candidateTerraces = MergeValue(draft.BaselineItemTerraces, draft.ItemTerraces, plan.ItemTerraces, ListingItemTerraceOverride.Same,
+                    t => CopyItemTerraces(t), plan.Id, nameof(ListingPlan.ItemTerraces), "Item terracing", conflicts)!;
                 if (conflicts.Count != 0)
                     throw new ListingPlanConflictException(conflicts, candidate.Select(Copy).ToArray(),
                         plan.Assignments.Select(Copy).ToArray(), plan.Revision,
@@ -362,6 +382,8 @@ public static class ListingPlanCatalog
                 candidate = draft.Assignments.Select(Copy).ToArray();
                 candidateReserves = draft.Reserves.Select(Copy).ToArray();
                 candidateSources = CopySupplySources(draft.SupplySources);
+                candidateDefault = PriceTerraceSpec.CopyOf(draft.DefaultTerrace);
+                candidateTerraces = CopyItemTerraces(draft.ItemTerraces);
             }
         }
 
@@ -376,6 +398,8 @@ public static class ListingPlanCatalog
         plan.Assignments = candidate.Select(Copy).ToList();
         plan.Reserves = candidateReserves.Select(Copy).ToList();
         plan.SupplySources = candidateSources;
+        plan.DefaultTerrace = candidateDefault;
+        plan.ItemTerraces = candidateTerraces;
         plan.UpdatedAtUtc = nowUtc;
         if (draft.IsNew)
             state.ListingPlans.Add(plan);
@@ -868,6 +892,64 @@ public static class ListingPlanCatalog
             }
         return issues;
     }
+
+    public static List<ListingItemTerraceOverride> CopyItemTerraces(IEnumerable<ListingItemTerraceOverride>? terraces) =>
+        (terraces ?? []).Select(terrace => terrace.Copy()).ToList();
+
+    /// <summary>A plan-level value merges whole: the side that changed it wins, both changing it differently conflicts.</summary>
+    private static T? MergeValue<T>(T? baseline, T? draft, T? current, Func<T, T, bool> same, Func<T?, T?> copy,
+        Guid planId, string field, string label, List<ListingPlanValidationIssue> conflicts) where T : class
+    {
+        bool Same(T? left, T? right) => left is null || right is null ? left is null && right is null : same(left, right);
+        if (Same(draft, baseline))
+            return copy(current);
+        if (!Same(current, baseline) && !Same(draft, current))
+            conflicts.Add(new(planId, field, $"{label} changed in both revisions."));
+        return copy(draft);
+    }
+
+    /// <summary>The item's terracing override, or null when it inherits the plan default.</summary>
+    public static ListingItemTerraceOverride? FindTerrace(IEnumerable<ListingItemTerraceOverride> terraces, uint itemId, ItemQualityPolicy quality) =>
+        terraces.FirstOrDefault(t => t.ItemId == itemId && t.Quality == quality);
+
+    /// <summary>The spec an item terraces by: its custom override, else Flat when forced, else the plan default (null is Flat).</summary>
+    public static PriceTerraceSpec? EffectiveTerrace(PriceTerraceSpec? planDefault, IEnumerable<ListingItemTerraceOverride> terraces,
+        uint itemId, ItemQualityPolicy quality) =>
+        FindTerrace(terraces, itemId, quality) switch
+        {
+            { ForceFlat: true } => null,
+            { Spec: { } spec } => spec,
+            _ => planDefault,
+        };
+
+    /// <summary>
+    /// The item's Surface per character, as the terrace planner lays it out: the plan owner first, then the other
+    /// characters by first assignment; each character's retainers in first-assignment order with their enabled planned slots.
+    /// </summary>
+    public static IReadOnlyList<(OwnerScope Character, TerraceCharacterSurface Surface)> TerraceSurfaces(
+        IReadOnlyList<ListingPlanAssignment> assignments, OwnerScope planOwner, uint itemId, ItemQualityPolicy quality)
+    {
+        var characters = new List<(OwnerScope Character, List<(ulong RetainerId, int Slots)> Retainers)>();
+        var rows = assignments.Where(a => a.ItemId == itemId && a.Quality == quality && a.Enabled && a.ListingCount > 0)
+            .OrderBy(a => SameCharacter(a.EffectiveOwner(planOwner), planOwner) ? 0 : 1);
+        foreach (var a in rows)
+        {
+            var character = a.EffectiveOwner(planOwner);
+            var index = characters.FindIndex(c => SameCharacter(c.Character, character));
+            if (index < 0) { characters.Add((character, [])); index = characters.Count - 1; }
+            var retainers = characters[index].Retainers;
+            var at = retainers.FindIndex(r => r.RetainerId == a.RetainerId);
+            if (at < 0) retainers.Add((a.RetainerId, a.ListingCount));
+            else retainers[at] = (a.RetainerId, retainers[at].Slots + a.ListingCount);
+        }
+        return characters.Select(c => (c.Character, new TerraceCharacterSurface(
+            c.Retainers.Select(r => new TerraceRetainerSurface(r.RetainerId, r.Slots)).ToArray()))).ToArray();
+    }
+
+    /// <summary>The item's Floor in a plan: its lowest positive planned price among enabled slots, or 0 when unpriced.</summary>
+    public static int ItemFloor(IEnumerable<ListingPlanAssignment> assignments, uint itemId, ItemQualityPolicy quality) =>
+        assignments.Where(a => a.ItemId == itemId && a.Quality == quality && a.Enabled && a.ListingCount > 0 && a.UnitPrice > 0)
+            .Select(a => a.UnitPrice).DefaultIfEmpty(0).Min();
 
     private static List<OwnerScope> CopySupplySources(IEnumerable<OwnerScope>? sources) =>
         (sources ?? []).Select(source => source with { }).ToList();

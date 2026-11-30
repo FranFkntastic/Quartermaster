@@ -82,7 +82,14 @@ internal sealed class ListingWorkspace
     private readonly DalamudSuggestionInputState bulkItemInput = new();
     private string? bulkUnits;
     private string? bulkPrice;
-    internal ListingMarketView? Market { get; set; }
+    private ListingMarketView? market;
+    internal ListingMarketView? Market
+    {
+        get => market;
+        set { market = value; if (value is not null) value.Registry = registry; }
+    }
+    private readonly TerraceEditor planTerraceEditor = new("plan", planLevel: true);
+    private bool openPlanTerracing;
     private readonly CourierSession? courier;
     // Other characters opened on a plan before any slot lists there, by plan; a character with planned slots always shows.
     private readonly Dictionary<Guid, List<OwnerScope>> openedCharacters = [];
@@ -375,7 +382,10 @@ internal sealed class ListingWorkspace
         const string menuLabel = "…##RQListingPlanMenu";
         var spacing = ImGui.GetStyle().ItemSpacing.X;
         var strip = ListableCharacters(runtime).Count > 0 || SupplyCharacters(runtime).Count > 0;
-        var avail = ImGui.GetContentRegionAvail().X - DalamudUiLayout.ButtonWidth(menuLabel) - spacing;
+        var samples = TerraceSamples(draft);
+        var terracing = "Terracing: " + TerraceEditor.Summary(draft.DefaultTerrace, samples[0].Floor, samples[0].Slots);
+        var avail = ImGui.GetContentRegionAvail().X - DalamudUiLayout.ButtonWidth(menuLabel) - spacing
+            - TerraceEditor.CaretButtonWidth(terracing) - spacing;
         var width = strip ? Math.Clamp(avail * .3f, 120f, 240f) : Math.Max(120f, avail);
         if (renamingPlanId == draft.PlanId)
             DrawPlanRename(runtime, width);
@@ -385,6 +395,84 @@ internal sealed class ListingWorkspace
         DrawPlanMenu(runtime, draft, menuLabel);
         if (strip) DrawCharacterStrip(runtime, draft);
         else characterFilter = null;
+        DrawPlanTerracing(draft, terracing, samples);
+    }
+
+    /// <summary>
+    /// The items the plan default's preview shows: the two highest-Floor planned items with the largest per-character
+    /// Surface each, else an 800k and a 180k example of 20 slots.
+    /// </summary>
+    private static IReadOnlyList<(string Name, int Floor, int Slots)> TerraceSamples(ListingPlanDraft draft)
+    {
+        var items = draft.Assignments.Where(a => a.Enabled && a.ListingCount > 0 && a.UnitPrice > 0)
+            .GroupBy(a => (a.ItemId, a.Quality))
+            .Select(g => (Name: g.First().ItemName, Floor: g.Min(a => a.UnitPrice),
+                Slots: g.GroupBy(a => a.EffectiveOwner(draft.Owner).LocalContentId ?? 0).Max(c => c.Sum(a => a.ListingCount))))
+            .OrderByDescending(item => item.Floor).Take(2).ToArray();
+        return items.Length > 0 ? items : [("800k", 800_000, 20), ("180k", 180_000, 20)];
+    }
+
+    /// <summary>Whether any character of the plan lists one item on two or more retainers (Layout applies).</summary>
+    private static bool LayoutApplies(ListingPlanDraft draft) =>
+        draft.Assignments.Where(a => a.Enabled && a.ListingCount > 0)
+            .GroupBy(a => (a.ItemId, a.Quality, a.EffectiveOwner(draft.Owner).LocalContentId ?? 0))
+            .Any(g => g.Select(a => a.RetainerId).Distinct().Skip(1).Any());
+
+    /// <summary>
+    /// The right-aligned Terracing pill and its Plan Default popover: the plan-wide Terraces / Rise / Ceiling (+% only),
+    /// Shape, Rounding and Layout, sample staircases, Set flat, and Apply to inheriting items. Editing the default alone
+    /// never touches a price; Apply (or an item's Set) writes them.
+    /// </summary>
+    private void DrawPlanTerracing(ListingPlanDraft draft, string label, IReadOnlyList<(string Name, int Floor, int Slots)> samples)
+    {
+        DalamudUiLayout.SameLineRight(TerraceEditor.CaretButtonWidth(label));
+        var open = ImGui.IsPopupOpen("RQPlanTerracing");
+        if (TerraceEditor.CaretButton("RQPlanTerracingPill", label, open)) openPlanTerracing = true;
+        registry.RegisterLastItem("quartermaster.listings.plan.terracing", "Open the plan's default terracing",
+            AgentBridgeUiControlKind.Reveal, true, open, label, () => openPlanTerracing = true);
+        if (openPlanTerracing) { ImGui.OpenPopup("RQPlanTerracing"); openPlanTerracing = false; }
+        if (!DalamudOwnedPopup.BeginOpaquePopup("RQPlanTerracing")) return;
+        try
+        {
+            var anchor = samples[0];
+            planTerraceEditor.Sync(draft.PlanId, draft.DefaultTerrace, spec => session.SetDefaultTerrace(spec), anchor.Floor, anchor.Slots);
+            planTerraceEditor.DrawFields(registry);
+            var n = planTerraceEditor.Resolution.Terraces;
+            planTerraceEditor.DrawShape(n, anchor.Slots, 300, registry);
+            if (n > 1) planTerraceEditor.DrawRoundingAndLayout(LayoutApplies(draft), registry);
+            var spec = session.Draft?.DefaultTerrace;
+            foreach (var (name, floor, slots) in samples)
+            {
+                var resolution = PriceTerracePlanner.Resolve(floor, spec, slots);
+                var steps = PriceTerracePlanner.Staircase(floor, spec, slots, resolution);
+                if (steps.Count == 0) continue;
+                TerraceEditor.DrawStaircase(steps, floor, steps[^1].Price, new Vector2(56, ImGui.GetTextLineHeight()));
+                ImGui.SameLine();
+                ImGui.TextDisabled(name);
+                ImGui.SameLine();
+                ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + 300);
+                ImGui.TextUnformatted(TerraceEditor.StaircaseText(steps));
+                ImGui.PopTextWrapPos();
+            }
+            var inheriting = session.InheritingItems().Count;
+            if (spec is null && inheriting == 0) return;
+            ImGui.Separator();
+            if (spec is not null)
+            {
+                if (ImGui.SmallButton("Set flat")) session.SetDefaultTerrace(null);
+                registry.RegisterLastButton("quartermaster.listings.plan.terracing.flat", "Make the plan default Flat", true,
+                    () => session.SetDefaultTerrace(null), "Set flat");
+                if (inheriting > 0) ImGui.SameLine();
+            }
+            if (inheriting > 0)
+            {
+                var apply = $"Apply to {inheriting} inheriting item{(inheriting == 1 ? "" : "s")}";
+                if (ImGui.SmallButton(apply)) session.ApplyDefaultTerraceToInheriting();
+                registry.RegisterLastButton("quartermaster.listings.plan.terracing.apply", "Re-terrace every inheriting item at its current Floor",
+                    true, () => session.ApplyDefaultTerraceToInheriting(), apply);
+            }
+        }
+        finally { ImGui.EndPopup(); }
     }
 
     /// <summary>The characters whose retainers the table shows: the logged-in one first, then the others the plan lists on or opened.</summary>
@@ -1274,6 +1362,10 @@ internal sealed class ListingWorkspace
         // Across characters one item keeps one price (unified pricing): another character's slot starts at the plan's.
         if (price == 0 && session.Draft is { } draft && (retainer.Character is not null || hubCharacter is not null || HasOtherCharacter(draft)))
             price = draft.Assignments.FirstOrDefault(a => a.ItemId == choice.ItemId && a.Quality == choice.Quality && a.UnitPrice > 0)?.UnitPrice ?? 0;
+        // A terraced item's new slot starts at its Floor; the staircase is rewritten only by the next Set or Apply.
+        if (session.Draft is { } terracedDraft && session.EffectiveTerrace(choice.ItemId, choice.Quality) is { IsFlat: false } &&
+            ListingPlanCatalog.ItemFloor(terracedDraft.Assignments, choice.ItemId, choice.Quality) is > 0 and var floor)
+            price = floor;
         Rewrite(retainer, picked, s => s.Assignment is { } a && a.ItemId == choice.ItemId && a.Quality == choice.Quality
             ? (false, null)
             : (true, new ListingSlotPlan(choice.ItemId, choice.ItemName, choice.Quality,
