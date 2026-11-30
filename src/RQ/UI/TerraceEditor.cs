@@ -608,9 +608,14 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
                 ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(.21f, .35f, .45f, 1));
                 ImGui.PushStyleColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.Text]);
             }
-            else ImGui.PushStyleColor(ImGuiCol.Text, QuartermasterPalette.Dim);
+            else
+            {
+                // Unselected options stay readable and clickable-looking: a dim button face reads as disabled.
+                ImGui.PushStyleColor(ImGuiCol.Button, ImGui.GetStyle().Colors[(int)ImGuiCol.FrameBg]);
+                ImGui.PushStyleColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.Text] with { W = .8f });
+            }
             if (ImGui.SmallButton($"{options[i]}##{id}-{i}") && !on) clicked = i;
-            ImGui.PopStyleColor(on ? 2 : 1);
+            ImGui.PopStyleColor(2);
             each?.Invoke(i);
             if (i < options.Count - 1) ImGui.SameLine();
         }

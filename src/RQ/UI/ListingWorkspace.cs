@@ -356,14 +356,13 @@ internal sealed class ListingWorkspace
     }
 
     /// <summary>
-    /// The docked Terracing panel's height under the retainer table: its content's (as last drawn), capped at about 45% of
-    /// the left pane, never squeezing the table below about six rows; scrolls beyond that.
+    /// The docked Terracing panel's height under the retainer table: its content's (as last drawn), never squeezing the
+    /// table below about eight rows; scrolls beyond that.
     /// </summary>
     private float TerracePanelHeight(float pane)
     {
         var spacing = ImGui.GetStyle().ItemSpacing.Y;
-        var cap = Math.Min(pane * .45f, pane - (ImGui.GetFrameHeightWithSpacing() * 7) - spacing);
-        cap = Math.Max(cap, Math.Min(pane * .45f, ImGui.GetFrameHeightWithSpacing() * 3));
+        var cap = Math.Max(pane - (ImGui.GetFrameHeightWithSpacing() * 9) - spacing, ImGui.GetFrameHeightWithSpacing() * 3);
         var wanted = terracePanelContent > 0 ? terracePanelContent : cap;
         return Math.Max(1, MathF.Floor(Math.Min(wanted, cap)));
     }

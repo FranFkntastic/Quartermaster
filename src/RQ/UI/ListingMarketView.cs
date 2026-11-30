@@ -557,7 +557,7 @@ internal sealed class ListingMarketView
             }
         }
         ImGui.Dummy(new Vector2(0, 2 * s));
-        TerraceEditor.RowLabel(state.Diverges ? "Profile · custom slots" : "Profile", width, TerraceEditor.SegmentWidth(options));
+        TerraceEditor.RowLabel("Profile", width, TerraceEditor.SegmentWidth(options));
         if (TerraceEditor.Segment("terrace-profile", options, Array.IndexOf(options, choice)) is { } chosen) Choose(options[chosen]);
         Registry?.RegisterLastAction("quartermaster.listings.market.terrace-profile", "How this item terraces",
             AgentBridgeUiControlKind.Select, true, false, string.Join(" | ", options.Select(o => o == choice ? $"[{o}]" : o)),
