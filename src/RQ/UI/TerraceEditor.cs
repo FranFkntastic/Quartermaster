@@ -325,7 +325,7 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
         {
             var point = new Vector2(X(i), Y(heights[i]));
             draw.AddCircleFilled(point, i == dragIndex ? 5 : 4, ImGui.GetColorU32(i == dragIndex ? QuartermasterPalette.Run : QuartermasterPalette.Info));
-            if (n <= 16 && i < counts.Length)
+            if (slots > 0 && n <= 16 && i < counts.Length)
             {
                 var label = counts[i].ToString(CultureInfo.InvariantCulture);
                 var size = ImGui.CalcTextSize(label);
@@ -521,13 +521,29 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
         }
     }
 
-    /// <summary>The pill summary of a spec at a Floor: <c>Flat</c> or <c>4 · +15% cap</c>.</summary>
+    /// <summary>
+    /// The pill summary: <c>Flat</c>, or the fields the user holds, never the auto-filled one, so it reads the same at
+    /// any Floor: <c>4 · +5%</c>, <c>4 · +15% cap</c>, <c>+5% · 900k cap</c>. A Floor and Surface, when known, decide
+    /// whether the spec degenerates to Flat there and how many terraces fit.
+    /// </summary>
     internal static string Summary(PriceTerraceSpec? spec, int floor, int surface)
     {
-        floor = Math.Max(1, floor);
-        var r = PriceTerracePlanner.Resolve(floor, spec, Math.Max(1, surface));
-        if (r.IsFlat) return "Flat";
-        var cap = (r.Ceiling - floor) * 100m / floor;
-        return $"{r.Terraces} · +{cap.ToString("0.#", CultureInfo.InvariantCulture)}% cap";
+        if (spec is null || spec.IsFlat) return "Flat";
+        var terraces = spec.Terraces;
+        if (floor > 0 && surface > 0)
+        {
+            var r = PriceTerracePlanner.Resolve(floor, spec, surface);
+            if (r.IsFlat) return "Flat";
+            if (terraces is not null) terraces = r.Terraces;
+        }
+        static string Value(decimal value, TerraceValueUnit unit) => unit == TerraceValueUnit.Percent
+            ? $"+{value.ToString("0.#", CultureInfo.InvariantCulture)}%" : Short((int)Math.Min(value, int.MaxValue));
+        var auto = PriceTerracePlanner.AutoField(spec);
+        var parts = new List<string>(2);
+        if (auto != TerraceField.Terraces && terraces is { } n) parts.Add(n.ToString(CultureInfo.InvariantCulture));
+        if (auto != TerraceField.Rise && spec.RiseValue is { } rise)
+            parts.Add(spec.RiseUnit == TerraceValueUnit.Percent ? Value(rise, spec.RiseUnit) : "+" + Value(rise, spec.RiseUnit));
+        if (auto != TerraceField.Ceiling && spec.CeilingValue is { } ceiling) parts.Add(Value(ceiling, spec.CeilingUnit) + " cap");
+        return string.Join(" · ", parts);
     }
 }

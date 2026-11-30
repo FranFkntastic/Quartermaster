@@ -380,6 +380,8 @@ internal sealed class ListingMarketView
         var effective = session.EffectiveTerrace(itemId, quality);
         var resolution = PriceTerracePlanner.Resolve(floor, effective, largest);
         var terraced = !resolution.IsFlat;
+        // An item the plan holds no slots of has no price to set here.
+        if (count == 0) return;
 
         ImGui.Separator();
         ImGui.TextDisabled(terraced ? $"Floor ({count} slots)" : $"All {count} slots");
