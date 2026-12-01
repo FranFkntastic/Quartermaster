@@ -21,7 +21,6 @@ namespace RQ.UI;
 /// </summary>
 internal sealed partial class MarketRunPane
 {
-    private const string PickerPopup = "reserve-home-picker";
     private const string MenuPopup = "reserve-item-menu";
 
     // A multi-character plan's incoming units arrive by courier (teal); a one-character plan only stows its own bags (green).
@@ -52,11 +51,12 @@ internal sealed partial class MarketRunPane
     private (OwnerScope Character, ulong Retainer)? bulkHome;
     private int bulkCap;
     private (string Key, int Value)? capEdit;
-    private OwnerScope? pickerCharacter;
-    private ulong? pickerRetainer;
-    // Popups the agent bridge asked to open; each opens on its item's next draw, inside that item's ID scope.
+    private readonly DalamudContainerPicker homePicker = new("reserve-home-picker");
+    private readonly DalamudContainerPicker bulkHomePicker = new("reserve-bulk-home-picker");
+    // Popups the agent bridge asked to open; each opens on its item's (or the bulk bar's) next draw, in that ID scope.
     private string? menuOpenRequest;
     private string? pickerOpenRequest;
+    private bool bulkHomeOpenRequest;
     private IReadOnlyList<DalamudDestinationColumn<HomeCell>>? homeColumns;
     private RowContext? drawing;
 
@@ -244,24 +244,19 @@ internal sealed partial class MarketRunPane
             selected?.ObservedGroups.Any(g => g.ItemId == item.ItemId && g.Quality == item.Quality) == true;
         if (sells) ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(new Vector4(.12f, .18f, .24f, .65f)));
 
-        var cell = ImGui.GetCursorPos();
-        var style = ImGui.GetStyle();
-        var rowTop = ImGui.GetCursorScreenPos().Y - style.CellPadding.Y;
-        var open = destinations.DrawLead(key, flow.Exception);
-        var leadHovered = ImGui.IsItemHovered();
-        Registry?.RegisterLastButton($"quartermaster.listings.reserves.expand.{key}", $"{(open ? "Collapse" : "Expand")} the homes of {label}",
-            true, () => destinations.Toggle(key), open ? "Expanded" : "Collapsed");
-        ImGui.SetCursorPos(cell);
-        // The selection target goes after the expander, which keeps its clicks.
-        DalamudTableSelectionRenderer.DrawRow(selection, keys, index, "##select", new Vector2(0, ImGui.GetFrameHeight()));
-        var targetHovered = ImGui.IsItemHovered();
-        if (ImGui.IsItemClicked(ImGuiMouseButton.Right)) OpenItem?.Invoke(item.ItemId);
-        Registry?.RegisterLastSelectable($"quartermaster.listings.reserves.select.{key}", $"Select {label}", true,
-            selection.IsSelected(key), () => selection.SetSelected(key, !selection.IsSelected(key)));
-        if (!leadHovered)
-            destinations.ToggleOnDoubleClick(key, rowTop, ImGui.GetFrameHeight() + (style.CellPadding.Y * 2f), menuLeft, targetHovered);
-        ImGui.SetCursorPos(new Vector2(cell.X + DalamudDestinationList.LeadWidth(), cell.Y));
-        ImGui.AlignTextToFramePadding();
+        var targetHovered = false;
+        var open = destinations.DrawEntryCell(key, flow.Exception, menuLeft,
+            expanded => Registry?.RegisterLastButton($"quartermaster.listings.reserves.expand.{key}",
+                $"{(expanded ? "Collapse" : "Expand")} the homes of {label}", true, () => destinations.Toggle(key), expanded ? "Expanded" : "Collapsed"),
+            () =>
+            {
+                DalamudTableSelectionRenderer.DrawRow(selection, keys, index, "##select", new Vector2(0, ImGui.GetFrameHeight()));
+                targetHovered = ImGui.IsItemHovered();
+                if (ImGui.IsItemClicked(ImGuiMouseButton.Right)) OpenItem?.Invoke(item.ItemId);
+                Registry?.RegisterLastSelectable($"quartermaster.listings.reserves.select.{key}", $"Select {label}", true,
+                    selection.IsSelected(key), () => selection.SetSelected(key, !selection.IsSelected(key)));
+                return targetHovered;
+            });
         var shown = DalamudUiLayout.ElideText(label, ImGui.GetContentRegionAvail().X);
         ImGui.TextUnformatted(shown);
         if (targetHovered && (shown != label || PriceSpan(draft, item) is not null))
@@ -525,21 +520,28 @@ internal sealed partial class MarketRunPane
             }
         const string other = "+ Other retainer…";
         chips.Next(DalamudDestinationList.ChipWidth(other, string.Empty));
-        if (DalamudDestinationList.DrawChip("other", other, string.Empty, QuartermasterPalette.Run) || pickerOpenRequest == key)
+        // The picker opens on the filtered character, else the logged-in one.
+        var first = ContainerPicks.GroupKey(CharacterFilter is { } filter
+            ? planCharacters.FirstOrDefault(c => (c.LocalContentId ?? 0) == filter) ?? runtime.Owner
+            : runtime.Owner);
+        if (DalamudDestinationList.DrawChip("##other", other, string.Empty, QuartermasterPalette.Run) || pickerOpenRequest == key)
         {
             pickerOpenRequest = null;
-            OpenPicker(runtime);
+            homePicker.Open(first, at: new Vector2(ImGui.GetItemRectMin().X, ImGui.GetItemRectMax().Y));
         }
         Registry?.RegisterLastButton($"quartermaster.listings.reserves.picker.{key}", $"Pick another retainer for {Label(item.ItemName, item.Quality)}",
             true, () => pickerOpenRequest = key);
-        DrawPicker(runtime, session, item, homes);
-    }
-
-    private void OpenPicker(QuartermasterRuntimeSnapshot runtime)
-    {
-        pickerCharacter = CharacterFilter is { } filter ? planCharacters.FirstOrDefault(c => (c.LocalContentId ?? 0) == filter) ?? runtime.Owner : runtime.Owner;
-        pickerRetainer = null;
-        ImGui.OpenPopup(PickerPopup);
+        // Any retainer on a plan character that is not a home yet, with its room, its units of the item and everything in it.
+        homePicker.Draw(
+            () => planCharacters
+                .Select(character => ContainerPicks.Group(character, Containers(runtime, character, item)
+                    .Where(c => c.Retainer is { } retainer && !homes.Any(home => home.SameHome(character, retainer)))))
+                .ToArray(),
+            pick => Place(runtime, session, item, PlacementOperation.AddFallback, pick.Value.Character, pick.Value.Retainer!.Value),
+            $"Add as #{homes.Count + 1:N0}",
+            showHas: true,
+            controls: ContainerPicks.Controls(Registry, $"quartermaster.listings.reserves.picker.{key}",
+                pick => $"Add {ContainerPicks.Label(pick)} as home #{homes.Count + 1:N0} of {Label(item.ItemName, item.Quality)}"));
     }
 
     /// <summary>
@@ -563,82 +565,6 @@ internal sealed partial class MarketRunPane
             .FirstOrDefault();
     }
 
-    /// <summary>Any retainer on a plan character, with its room, what it holds of the item and everything else in it.</summary>
-    private void DrawPicker(QuartermasterRuntimeSnapshot runtime, ListingPlanDraftSession session, MarketRunItem item, IReadOnlyList<PlacementHome> homes)
-    {
-        if (!DalamudOwnedPopup.BeginOpaquePopup(PickerPopup)) return;
-        var key = ItemKey(item);
-        var character = pickerCharacter ?? runtime.Owner;
-        if (MultiCharacter)
-        {
-            ImGui.SetNextItemWidth(220 * ImGuiHelpers.GlobalScale);
-            if (ImGui.BeginCombo("##picker-character", character.CharacterName))
-            {
-                foreach (var candidate in planCharacters)
-                    if (ImGui.Selectable(candidate.CharacterName, ListingPlanCatalog.SameCharacter(candidate, character)))
-                    {
-                        pickerCharacter = candidate;
-                        pickerRetainer = null;
-                    }
-                ImGui.EndCombo();
-            }
-        }
-        var containers = Containers(runtime, character, item).Where(c => c.Retainer is not null).ToArray();
-        var scale = ImGuiHelpers.GlobalScale;
-        if (ImGui.BeginTable("##picker-retainers", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.SizingFixedFit,
-                new Vector2(Math.Max(360 * scale, DalamudDestinationList.RoomWidth() + (260 * scale)), 0)))
-        {
-            ImGui.TableSetupColumn("Retainer", ImGuiTableColumnFlags.WidthStretch);
-            ImGui.TableSetupColumn("Room", ImGuiTableColumnFlags.WidthFixed, DalamudDestinationList.RoomWidth());
-            ImGui.TableSetupColumn("Holds", ImGuiTableColumnFlags.WidthFixed, 54 * scale);
-            ImGui.TableHeadersRow();
-            foreach (var container in containers)
-            {
-                var retainer = container.Retainer!.Value;
-                var isHome = homes.Any(home => home.SameHome(character, retainer));
-                ImGui.TableNextRow();
-                ImGui.TableNextColumn();
-                ImGui.BeginDisabled(isHome);
-                if (ImGui.Selectable($"{container.Name}{(isHome ? " · home" : string.Empty)}##picker-{retainer}", pickerRetainer == retainer,
-                        ImGuiSelectableFlags.SpanAllColumns | ImGuiSelectableFlags.DontClosePopups))
-                    pickerRetainer = retainer;
-                ImGui.EndDisabled();
-                Registry?.RegisterLastSelectable($"quartermaster.listings.reserves.picker.{key}.{character.LocalContentId}.{retainer}",
-                    container.Name, !isHome, pickerRetainer == retainer, () => pickerRetainer = retainer);
-                ImGui.TableNextColumn();
-                DalamudDestinationList.DrawRoom(arrivals.Room(retainer) ?? new DalamudRoom(container.Capacity, container.Free), destinations.Style);
-                ImGui.TableNextColumn();
-                RightAligned(container.Has is { } has ? has.ToString("N0") : "—", null);
-            }
-            ImGui.EndTable();
-        }
-        if (containers.FirstOrDefault(c => c.Retainer == pickerRetainer) is { } chosen && chosen.Contents.Count > 0)
-        {
-            ImGui.TextDisabled($"{chosen.Name} holds");
-            foreach (var (name, quantity) in chosen.Contents.Take(8))
-                ImGui.TextUnformatted($"{name} ×{quantity:N0}");
-            if (chosen.Contents.Count > 8) ImGui.TextDisabled($"+{chosen.Contents.Count - 8:N0} more");
-        }
-        var add = $"Add as #{homes.Count + 1:N0}";
-        ImGui.BeginDisabled(pickerRetainer is null);
-        void Add()
-        {
-            if (pickerRetainer is not { } retainer) return;
-            Place(runtime, session, item, PlacementOperation.AddFallback, character, retainer);
-            pickerRetainer = null;
-        }
-        if (UiLayout.PrimaryButton($"{add}##picker-add"))
-        {
-            Add();
-            ImGui.CloseCurrentPopup();
-        }
-        ImGui.EndDisabled();
-        Registry?.RegisterLastButton($"quartermaster.listings.reserves.picker.add.{key}", add, pickerRetainer is not null, Add);
-        ImGui.SameLine();
-        if (ImGui.Button("Cancel##picker-cancel")) ImGui.CloseCurrentPopup();
-        ImGui.EndPopup();
-    }
-
     // ---- Bulk ------------------------------------------------------------------------------------
 
     /// <summary>With items selected: pick a home, then make it first or add it as a fallback, or work the homes in bulk.</summary>
@@ -656,20 +582,27 @@ internal sealed partial class MarketRunPane
             var preview = bulkHome is { } home
                 ? HomeLabel(runtime, home.Character, home.Retainer, CourierSession.ContainerLabel(runtime, home.Retainer))
                 : "Home…";
+            var homeGroup = bulkHome is { } picked ? ContainerPicks.GroupKey(picked.Character) : null;
+            var homeKey = bulkHome is { } pickedHome ? ContainerPicks.Key(pickedHome.Retainer) : null;
             ImGui.SameLine();
-            ImGui.SetNextItemWidth(180 * ImGuiHelpers.GlobalScale);
-            if (ImGui.BeginCombo("##bulk-home", preview))
+            bulkHomePicker.DrawCombo(preview, 180 * ImGuiHelpers.GlobalScale, homeGroup, homeKey);
+            if (bulkHomeOpenRequest)
             {
-                foreach (var character in planCharacters)
-                    foreach (var retainer in CourierSession.Retainers(runtime, character))
-                    {
-                        var label = HomeLabel(runtime, character, retainer.RetainerId, retainer.RetainerName);
-                        var picked = bulkHome is { } current && current.Retainer == retainer.RetainerId;
-                        if (ImGui.Selectable($"{label}##bulk-home-{retainer.RetainerId}", picked))
-                            bulkHome = (character, retainer.RetainerId);
-                    }
-                ImGui.EndCombo();
+                bulkHomeOpenRequest = false;
+                bulkHomePicker.Open(homeGroup, homeKey, new Vector2(ImGui.GetItemRectMin().X, ImGui.GetItemRectMax().Y));
             }
+            Registry?.RegisterLastButton("quartermaster.listings.reserves.bulk.home", "Pick the home Make first and Add as fallback apply",
+                true, () => bulkHomeOpenRequest = true, preview);
+            // The home Make first / Add as fallback apply: any retainer on a plan character.
+            bulkHomePicker.Draw(
+                () => planCharacters
+                    .Select(character => ContainerPicks.Group(character, Courier?.Containers(runtime, character, 0, ItemQualityPolicy.Any)
+                        .Where(c => c.Retainer is not null) ?? []))
+                    .ToArray(),
+                pick => bulkHome = (pick.Value.Character, pick.Value.Retainer!.Value),
+                "Choose",
+                controls: ContainerPicks.Controls(Registry, "quartermaster.listings.reserves.bulk.home.picker",
+                    pick => $"Make {ContainerPicks.Label(pick)} the home the bulk actions apply"));
             var hasHome = bulkHome is not null;
             Bulk("Make first", "make-first", hasHome, () => Each(PlacementOperation.MakeFirst, bulkHome!.Value.Character, bulkHome.Value.Retainer));
             Bulk("Add as fallback", "add-fallback", hasHome, () => Each(PlacementOperation.AddFallback, bulkHome!.Value.Character, bulkHome.Value.Retainer));

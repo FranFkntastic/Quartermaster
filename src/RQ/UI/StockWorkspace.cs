@@ -120,6 +120,18 @@ internal sealed class StockWorkspace
     private int drawingIndex;
     /// <summary>A location popup the agent bridge asked to open; the detail row opens it in its own ID scope.</summary>
     private string? pendingLocationPopup;
+    // Destination pickers: the toolbar's, and a location row's (one is open at a time, in its row's ID scope).
+    private readonly DalamudContainerPicker sendPicker = new("RQStockSend");
+    private readonly DalamudContainerPicker stowPicker = new("RQStockStow");
+    private readonly DalamudContainerPicker locationSendPicker = new("##location-send");
+    private readonly DalamudContainerPicker locationStowPicker = new("##location-stow");
+    // The row menu's send and stow pick their destination once the menu has closed, outside the table.
+    private readonly DalamudContainerPicker rowSendPicker = new("##row-send");
+    private readonly DalamudContainerPicker rowStowPicker = new("##row-stow");
+    private (IReadOnlyList<StockGroup> Items, OwnerScope? Source)? rowSendRequest;
+    private IReadOnlyList<StockGroup>? rowStowRequest;
+    private (IReadOnlyList<StockGroup> Items, OwnerScope? Source) rowSending = ([], null);
+    private IReadOnlyList<StockGroup> rowStowing = [];
 
     private bool IsAccountMode => accountWide && viewedCharacter is null && !catalogMode;
 
@@ -407,6 +419,7 @@ internal sealed class StockWorkspace
         if (ImGui.BeginChild("##RQStockMain", Vector2.Zero, false))
             DrawWorkspace(runtime, timings);
         ImGui.EndChild();
+        DrawRowPickers(runtime);
         drawingRows = null;
         stockDrawMilliseconds = Stopwatch.GetElapsedTime(drawStarted).TotalMilliseconds;
     }
@@ -813,10 +826,12 @@ internal sealed class StockWorkspace
 
         if (pendingLocationPopup is { } pending && pending.Length == control.Length + 5 && pending.EndsWith(control, StringComparison.Ordinal))
         {
-            var popup = pending.StartsWith("menu:", StringComparison.Ordinal) ? "##location-menu"
-                : pending.StartsWith("send:", StringComparison.Ordinal) ? "##location-send"
-                : "##location-stow";
-            ImGui.OpenPopup(popup);
+            if (pending.StartsWith("send:", StringComparison.Ordinal))
+                locationSendPicker.Open();
+            else if (pending.StartsWith("stow:", StringComparison.Ordinal))
+                locationStowPicker.Open();
+            else
+                ImGui.OpenPopup("##location-menu");
             pendingLocationPopup = null;
         }
 
@@ -824,22 +839,16 @@ internal sealed class StockWorkspace
         {
             ImGui.TextDisabled($"{location.Character.CharacterName} · {location.Container}");
             ImGui.Separator();
+            // The destination pickers open once this menu has closed, on the row's next draw.
             if (canSend)
             {
-                if (ImGui.BeginMenu("Send to", identified))
-                {
-                    if (LocationItem(runtime, itemId, location) is { } source)
-                        DrawSendDestinations(runtime, [source], location.Character, $"{control}.send");
-                    ImGui.EndMenu();
-                }
+                if (ImGui.MenuItem("Send to…", string.Empty, false, identified))
+                    pendingLocationPopup = $"send:{control}";
                 if (!identified && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                     ImGui.SetTooltip("Log in to plan courier lines");
             }
-            if (canStow && ImGui.BeginMenu("Stow carried"))
-            {
-                DrawStowDestinations(runtime, [current!]);
-                ImGui.EndMenu();
-            }
+            if (canStow && ImGui.MenuItem("Stow carried…"))
+                pendingLocationPopup = $"stow:{control}";
             if (canPlan)
             {
                 if (ImGui.MenuItem("Add to plan"))
@@ -854,19 +863,11 @@ internal sealed class StockWorkspace
             ImGui.EndPopup();
         }
 
-        // The agent bridge cannot hover a submenu open, so its send and stow open these instead.
-        if (canSend && DalamudOwnedPopup.BeginOpaquePopup("##location-send"))
-        {
-            ImGui.TextDisabled($"From {location.Label}");
-            if (LocationItem(runtime, itemId, location) is { } source)
-                DrawSendDestinations(runtime, [source], location.Character, $"{control}.send");
-            ImGui.EndPopup();
-        }
-        if (canStow && DalamudOwnedPopup.BeginOpaquePopup("##location-stow"))
-        {
-            DrawStowDestinations(runtime, [current!]);
-            ImGui.EndPopup();
-        }
+        if (canSend)
+            DrawSendPicker(locationSendPicker, runtime, () => LocationItem(runtime, itemId, location) is { } source ? [source] : [],
+                location.Character, $"{control}.send", lone: true);
+        if (canStow)
+            DrawStowPicker(locationStowPicker, runtime, [current!], $"{control}.stow");
     }
 
     /// <summary>
@@ -1676,7 +1677,7 @@ internal sealed class StockWorkspace
         var right = max.X - ImGui.GetStyle().FramePadding.X;
         // Containers show their free slots, never their item count: the two side by side read as one figure.
         var figure = space is { } container
-            ? container.Free is { } free ? FreeSlotsBar.Text(free) : "—"
+            ? container.Free is { } free ? DalamudFreeSlots.Text(free) : "—"
             : count;
         if (!string.IsNullOrEmpty(figure))
         {
@@ -1684,7 +1685,7 @@ internal sealed class StockWorkspace
             right -= size.X;
             var at = new Vector2(right, Middle(size.Y));
             if (space is { Free: { } left })
-                FreeSlotsBar.PaintText(at, left, QuartermasterPalette.Dim);
+                DalamudFreeSlots.PaintText(at, left, QuartermasterPalette.Dim);
             else
                 draw.AddText(at, ImGui.GetColorU32(ImGuiCol.TextDisabled), figure);
             right -= ImGui.GetStyle().ItemInnerSpacing.X * 2f;
@@ -2196,14 +2197,10 @@ internal sealed class StockWorkspace
             () => stowRequested = true, "Selected carried stock");
         if (stowRequested)
         {
-            ImGui.OpenPopup("RQStockStow");
+            stowPicker.Open(at: new Vector2(ImGui.GetItemRectMin().X, ImGui.GetItemRectMax().Y));
             stowRequested = false;
         }
-        if (DalamudOwnedPopup.BeginOpaquePopup("RQStockStow"))
-        {
-            DrawStowDestinations(runtime, ResolveSelection(runtime).Stock.Where(item => item.PlayerQuantity > 0).ToArray());
-            ImGui.EndPopup();
-        }
+        DrawStowPicker(stowPicker, runtime, ResolveSelection(runtime).Stock.Where(item => item.PlayerQuantity > 0).ToArray(), "quartermaster.stock.stow");
     }
 
     /// <summary>Send stays in its place, disabled, so the reason is one hover away.</summary>
@@ -2238,16 +2235,10 @@ internal sealed class StockWorkspace
             () => sendRequested = true, send.Source is { } from ? $"From {from.CharacterName}; {send.Items.Count:N0} items" : "Selected owned stock");
         if (sendRequested)
         {
-            ImGui.OpenPopup("RQStockSend");
+            sendPicker.Open(at: new Vector2(ImGui.GetItemRectMin().X, ImGui.GetItemRectMax().Y));
             sendRequested = false;
         }
-        if (DalamudOwnedPopup.BeginOpaquePopup("RQStockSend"))
-        {
-            if (IsAccountMode && send.Source is { } source)
-                ImGui.TextDisabled($"From {(source.Matches(runtime.Owner) ? HereName(runtime) : source.CharacterName)}");
-            DrawSendDestinations(runtime, send.Items, send.Source, "quartermaster.stock.send");
-            ImGui.EndPopup();
-        }
+        DrawSendPicker(sendPicker, runtime, () => send.Items, send.Source, "quartermaster.stock.send", send.Items.Count == 1);
     }
 
     /// <summary>
@@ -2586,11 +2577,8 @@ internal sealed class StockWorkspace
         var canStow = item is { PlayerQuantity: > 0 } && runtime.Owner.HasStableIdentity;
         if (!canStow)
             ImGui.BeginDisabled();
-        if (ImGui.BeginMenu("Stow carried"))
-        {
-            DrawStowDestinations(runtime, [item!]);
-            ImGui.EndMenu();
-        }
+        if (ImGui.MenuItem("Stow carried…"))
+            rowStowRequest = [item!];
         if (!canStow)
             ImGui.EndDisabled();
 
@@ -2614,7 +2602,7 @@ internal sealed class StockWorkspace
         foreach (var source in sources)
             if (CharacterItem(runtime, source.Character, row.Item.ItemId) is { } held)
                 DrawSendMenu(runtime, held, source.Character,
-                    $"Send from {(source.IsCurrent ? HereName(runtime) : source.Character.CharacterName)}##send-from:{source.Character.LocalContentId}");
+                    $"Send from {(source.IsCurrent ? HereName(runtime) : source.Character.CharacterName)}…##send-from:{source.Character.LocalContentId}");
     }
 
     private static void DrawExternalMenuItem()
@@ -2626,30 +2614,63 @@ internal sealed class StockWorkspace
             ImGui.SetTooltip(ExternalLocationTooltip);
     }
 
-    /// <summary>A menu of courier destinations for one character's units of an item.</summary>
-    private void DrawSendMenu(QuartermasterRuntimeSnapshot runtime, StockGroup item, OwnerScope? source, string label = "Send to")
+    /// <summary>Sends one character's units of an item: picks the courier destination once the menu has closed.</summary>
+    private void DrawSendMenu(QuartermasterRuntimeSnapshot runtime, StockGroup item, OwnerScope? source, string label = "Send to…")
     {
         if (runtime.Owner.HasStableIdentity && CanSend(item) && transferPlans.HasCourierDestinations(runtime, source) &&
-            ImGui.BeginMenu(label))
+            ImGui.MenuItem(label))
+            rowSendRequest = ([item], source);
+    }
+
+    /// <summary>The row menu's send and stow destination pickers, opened by their menu items.</summary>
+    private void DrawRowPickers(QuartermasterRuntimeSnapshot runtime)
+    {
+        if (rowSendRequest is { } send)
         {
-            DrawSendDestinations(runtime, [item], source);
-            ImGui.EndMenu();
+            rowSending = send;
+            rowSendRequest = null;
+            rowSendPicker.Open();
         }
+        if (rowStowRequest is { } stow)
+        {
+            rowStowing = stow;
+            rowStowRequest = null;
+            rowStowPicker.Open();
+        }
+        var sending = rowSending;
+        DrawSendPicker(rowSendPicker, runtime, () => sending.Items, sending.Source, "quartermaster.stock.row.send", sending.Items.Count == 1);
+        DrawStowPicker(rowStowPicker, runtime, rowStowing, "quartermaster.stock.row.stow");
     }
 
     private static bool CanSend(StockGroup item) => item.PlayerQuantity > 0 || item.RetainerQuantity > 0;
 
     /// <summary>
-    /// Adds courier lines for the items' units on <paramref name="source"/> (the logged-in character
-    /// when null), one line per item draining each container holding it into the chosen destination.
+    /// Sends items from <paramref name="source"/> (the logged-in character when null): one courier line per item, draining
+    /// each container holding it into the picked destination. A lone item shows what each container already has of it.
     /// </summary>
-    private void DrawSendDestinations(QuartermasterRuntimeSnapshot runtime, IReadOnlyList<StockGroup> items, OwnerScope? source, string? controlPrefix = null)
+    /// <param name="items">What is sent; read only while the picker is open.</param>
+    /// <param name="lone">Whether exactly one item is sent.</param>
+    private void DrawSendPicker(DalamudContainerPicker picker, QuartermasterRuntimeSnapshot runtime, Func<IReadOnlyList<StockGroup>> items,
+        OwnerScope? source, string controlPrefix, bool lone)
     {
-        transferPlans.DrawCourierDestinations(runtime, (character, retainer) =>
-        {
-            transferPlans.AddCourier(runtime, items, character, retainer, source);
-            stockSelection.Clear();
-        }, controlPrefix: controlPrefix, source: source);
+        IReadOnlyList<StockGroup>? sending = null;
+        IReadOnlyList<StockGroup> Sending() => sending ??= items();
+        picker.Draw(
+            () =>
+            {
+                var itemId = Sending() is [var only] ? only.ItemId : 0u;
+                return courier.Destinations(runtime, source)
+                    .Select(character => ContainerPicks.Group(character, courier.Containers(runtime, character, itemId, ItemQualityPolicy.Any)))
+                    .ToArray();
+            },
+            pick =>
+            {
+                transferPlans.AddCourier(runtime, Sending(), pick.Value.Character, pick.Value.Retainer, source);
+                stockSelection.Clear();
+            },
+            "Send",
+            showHas: lone,
+            controls: ContainerPicks.Controls(reviewRegistry, $"{controlPrefix}.picker", pick => $"Send to {ContainerPicks.Label(pick)}"));
     }
 
     private void AddStockItemsToItemGroup(
@@ -2663,17 +2684,39 @@ internal sealed class StockWorkspace
         itemGroupWorkspace.AddStockItems(runtime.State, items);
     }
 
-    private void DrawStowDestinations(QuartermasterRuntimeSnapshot runtime, IReadOnlyList<StockGroup> items)
+    /// <summary>Stows carried items: in any retainer, or one the logged-in character can open.</summary>
+    private void DrawStowPicker(DalamudContainerPicker picker, QuartermasterRuntimeSnapshot runtime, IReadOnlyList<StockGroup> items, string controlPrefix)
     {
-        void Add(ulong? id) { try { transferPlans.AddStock(runtime, items, true, id); stockSelection.Clear(); } catch (Exception exception) { transferExecution.ReportInlineError(exception.Message); } }
-        if (ImGui.MenuItem("Any retainer")) Add(null);
-        reviewRegistry.RegisterLastButton("quartermaster.stock.stow.any", "Stow in any retainer", items.Count > 0, () => Add(null), "Available");
-        foreach (var retainer in runtime.Retainers.Values.Where(r => r.Owner.Matches(runtime.Owner) && r.IsCurrentlyAssigned is not false && r.IsUiAccessible is not false).OrderBy(r => r.RetainerName))
-        {
-            if (ImGui.MenuItem(retainer.RetainerName)) Add(retainer.RetainerId);
-            reviewRegistry.RegisterLastButton($"quartermaster.stock.stow.{retainer.RetainerId}", $"Stow in {retainer.RetainerName}", items.Count > 0,
-                () => Add(retainer.RetainerId), "Available");
-        }
+        var owner = runtime.Owner;
+        picker.Draw(
+            () =>
+            {
+                var accessible = runtime.Retainers.Values
+                    .Where(r => r.Owner.Matches(owner) && r.IsCurrentlyAssigned is not false && r.IsUiAccessible is not false)
+                    .Select(r => r.RetainerId)
+                    .ToHashSet();
+                var itemId = items is [var only] ? only.ItemId : 0u;
+                var choices = new List<DalamudContainerChoice<ContainerPick>> { new(ContainerPicks.AnyKey, "Any retainer", new ContainerPick(owner, null)) };
+                choices.AddRange(courier.Containers(runtime, owner, itemId, ItemQualityPolicy.Any)
+                    .Where(container => container.Retainer is { } id && accessible.Contains(id))
+                    .Select(container => ContainerPicks.Choice(owner, container)));
+                return [new DalamudContainerGroup<ContainerPick>(ContainerPicks.GroupKey(owner), CourierSession.CharacterLabel(owner), choices)];
+            },
+            pick =>
+            {
+                try
+                {
+                    transferPlans.AddStock(runtime, items, true, pick.Value.Retainer);
+                    stockSelection.Clear();
+                }
+                catch (Exception exception)
+                {
+                    transferExecution.ReportInlineError(exception.Message);
+                }
+            },
+            "Stow",
+            showHas: items.Count == 1,
+            controls: ContainerPicks.Controls(reviewRegistry, $"{controlPrefix}.picker", pick => $"Stow in {pick.Label}"));
     }
 
     private void UpsertSelectedStockRules(

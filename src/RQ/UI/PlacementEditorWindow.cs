@@ -152,7 +152,7 @@ internal sealed class PlacementEditorWindow : Window
             if (edits.Count > 0)
                 service.QueuePlacementEdit(scope, edits, Saved);
             return true;
-        });
+        }, retainer => courier.Containers(current, target, 0, ItemQualityPolicy.Any).FirstOrDefault(c => c.Retainer == retainer));
     }
 
     /// <summary>

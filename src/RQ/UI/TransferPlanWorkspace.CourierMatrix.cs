@@ -66,7 +66,6 @@ internal sealed partial class TransferPlanWorkspace
     private static readonly Vector4 MatrixHoverColor = new(.14f, .19f, .23f, 1f);
     private const float MatrixHeaderAngle = 48f * MathF.PI / 180f;
     private const string CourierCellPopup = "##courier-cell-bounds";
-    private const string CourierMatrixPickerPopup = "##courier-matrix-picker";
 
     /// <summary>Frozen columns before the first container: Item (with its moves under it) and the line's actions.</summary>
     private const int MatrixLead = 2;
@@ -128,6 +127,10 @@ internal sealed partial class TransferPlanWorkspace
     private Guid? courierPickerRule;
     private bool courierPickerOpenRequested;
     private Vector2 courierPickerAnchor;
+    private readonly DalamudContainerPicker courierMatrixPicker = new("##courier-matrix-picker");
+    /// <summary>The bulk bar's container target picker; a bridge request to open it opens on the bar's next draw.</summary>
+    private readonly DalamudContainerPicker courierBulkPicker = new("##courier-bulk-picker");
+    private bool courierBulkPickerOpenRequested;
 
     /// <summary>The cell whose bounds popover is open: its line and container.</summary>
     private (Guid RuleId, OwnerScope Character, ulong? Retainer)? courierCellEdit;
@@ -1006,37 +1009,35 @@ internal sealed partial class TransferPlanWorkspace
         if (courierPickerOpenRequested)
         {
             courierPickerOpenRequested = false;
-            pickerCharacter = null;
-            pickerContainer = default;
-            pickerClose = false;
-            ImGui.OpenPopup(CourierMatrixPickerPopup);
+            courierMatrixPicker.Open(at: courierPickerAnchor);
         }
-        if (!ImGui.IsPopupOpen(CourierMatrixPickerPopup))
-            return;
-        ImGui.SetNextWindowPos(courierPickerAnchor, ImGuiCond.Appearing);
         const string ids = "quartermaster.courier.matrix.picker";
         if (courierPickerRule is { } ruleId)
         {
-            var row = projection.Rows.FirstOrDefault(candidate => candidate.Rule.Id == ruleId);
-            var choices = row?.Distribution is { } allocation ? PlaceChoices(row, allocation) : [];
-            DrawContainerPicker(CourierMatrixPickerPopup, ids, choices, showHas: true,
-                (character, retainer) =>
+            TransferWorkbenchRow? Row() => projection.Rows.FirstOrDefault(candidate => candidate.Rule.Id == ruleId);
+            courierMatrixPicker.Draw(
+                () => Row() is { Distribution: { } allocation } row ? PlaceChoices(row, allocation) : [],
+                pick =>
                 {
-                    if (row is not null && MutateCourierLine(row, line => line.WithPlace(character, retainer)))
+                    var (character, retainer) = pick.Value;
+                    if (Row() is { } row && MutateCourierLine(row, line => line.WithPlace(character, retainer)))
                         PinCourierColumn(character, retainer);
                 },
-                (character, name) => $"Add {character.CharacterName} · {name} to {row?.Rule.ItemName}");
+                showHas: true,
+                controls: ContainerPicks.Controls(reviewRegistry, ids, pick => $"Add {ContainerPicks.Label(pick)} to {Row()?.Rule.ItemName}"));
             return;
         }
-        var shown = new HashSet<(ulong?, ulong?)>(courierShownColumns.Select(column => column.Key));
-        var hidden = courier.DestinationCharacters(runtime)
-            .Select(character => (Character: character, Containers: courier.Containers(runtime, character, 0, ItemQualityPolicy.Any)
-                .Where(container => !shown.Contains((character.LocalContentId, container.Retainer)))
-                .ToArray()))
-            .Where(choice => choice.Containers.Length > 0)
-            .ToArray();
-        DrawContainerPicker(CourierMatrixPickerPopup, ids, hidden, showHas: false, PinCourierColumn,
-            (character, name) => $"Show {character.CharacterName} · {name} as a matrix column");
+        courierMatrixPicker.Draw(
+            () =>
+            {
+                var shown = new HashSet<(ulong?, ulong?)>(courierShownColumns.Select(column => column.Key));
+                return courier.DestinationCharacters(runtime)
+                    .Select(character => ContainerPicks.Group(character, courier.Containers(runtime, character, 0, ItemQualityPolicy.Any)
+                        .Where(container => !shown.Contains((character.LocalContentId, container.Retainer)))))
+                    .ToArray();
+            },
+            pick => PinCourierColumn(pick.Value.Character, pick.Value.Retainer),
+            controls: ContainerPicks.Controls(reviewRegistry, ids, pick => $"Show {ContainerPicks.Label(pick)} as a matrix column"));
     }
 
     /// <summary>
@@ -1438,25 +1439,9 @@ internal sealed partial class TransferPlanWorkspace
                      ?? (courierPlanColumns.Length > 0 ? courierPlanColumns[0] : courierReachableColumns.FirstOrDefault());
         var comboWidth = 170f * scale;
         DalamudUiLayout.SameLineIfFits(comboWidth);
-        ImGui.SetNextItemWidth(comboWidth);
-        if (ImGui.BeginCombo("##RQCourierBulkContainer", target?.Label ?? "Container"))
-        {
-            foreach (var column in courierPlanColumns)
-                if (ImGui.Selectable($"{column.Label}##bulk-{column.Slug}", target?.Key == column.Key))
-                    courierBulkContainer = column.Key;
-            var first = true;
-            foreach (var column in courierReachableColumns)
-            {
-                if (courierPlanColumns.Any(used => used.Key == column.Key))
-                    continue;
-                if (first && courierPlanColumns.Length > 0)
-                    ImGui.Separator();
-                first = false;
-                if (ImGui.Selectable($"{column.Label}##bulk-{column.Slug}", target?.Key == column.Key))
-                    courierBulkContainer = column.Key;
-            }
-            ImGui.EndCombo();
-        }
+        var targetGroup = target is null ? null : ContainerPicks.GroupKey(target.Character);
+        var targetKey = target is null ? null : ContainerPicks.Key(target.Retainer);
+        courierBulkPicker.DrawCombo(target?.Label ?? "Container", comboWidth, targetGroup, targetKey);
         var choices = courierBulkChoices;
         reviewRegistry.RegisterLastAction(
             "quartermaster.courier.bulk.container",
@@ -1477,6 +1462,32 @@ internal sealed partial class TransferPlanWorkspace
                 courierBulkContainer = match.Key;
                 return AgentBridgeUiActionResult.Ok($"Bulk bar targets {match.Label}.");
             });
+        if (courierBulkPickerOpenRequested)
+        {
+            courierBulkPickerOpenRequested = false;
+            courierBulkPicker.Open(targetGroup, targetKey, new Vector2(ImGui.GetItemRectMin().X, ImGui.GetItemRectMax().Y));
+        }
+        reviewRegistry.RegisterLastButton("quartermaster.courier.bulk.container.open", "Open the picker of the container the bulk bar sets",
+            true, () => courierBulkPickerOpenRequested = true, target?.Label);
+        // Containers on the plan come first within each character, as the matrix shows them.
+        courierBulkPicker.Draw(
+            () => choices
+                .GroupBy(column => column.Character.LocalContentId)
+                .Select(group => new DalamudContainerGroup<ContainerPick>(
+                    ContainerPicks.GroupKey(group.First().Character),
+                    CourierSession.CharacterLabel(group.First().Character),
+                    group.Select(column =>
+                        courier.Containers(runtime, column.Character, 0, ItemQualityPolicy.Any).FirstOrDefault(container => container.Retainer == column.Retainer)
+                            is { } container
+                            ? ContainerPicks.Choice(column.Character, container)
+                            : new DalamudContainerChoice<ContainerPick>(ContainerPicks.Key(column.Retainer), column.ContainerLabel,
+                                new ContainerPick(column.Character, column.Retainer)))
+                        .ToArray()))
+                .ToArray(),
+            pick => courierBulkContainer = (pick.Value.Character.LocalContentId, pick.Value.Retainer),
+            "Choose",
+            controls: ContainerPicks.Controls(reviewRegistry, "quartermaster.courier.bulk.picker",
+                pick => $"Make {ContainerPicks.Label(pick)} the container the bulk bar sets"));
 
         var has = target is not null && selectedIds.Length > 0;
         var owner = runtime.Owner;

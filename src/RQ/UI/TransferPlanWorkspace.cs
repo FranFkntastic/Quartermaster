@@ -706,7 +706,7 @@ internal sealed partial class TransferPlanWorkspace
             var routing = changes.ToDictionary(change => change.Key, change => change.Routing);
             return MutateRules(owner, plan.Id, routing.Keys.ToArray(),
                 rule => rule.Routing = routing[rule.Id].Copy());
-        });
+        }, describe: retainer => courier.Containers(runtime, runtime.Owner, 0, ItemQualityPolicy.Any).FirstOrDefault(c => c.Retainer == retainer));
     }
 
     /// <summary>
@@ -1755,65 +1755,6 @@ internal sealed partial class TransferPlanWorkspace
         var summary = TransferPresentation.RouteSummary(rule.Routing, row.Runtime.Retainers, row.Owner);
         if (ImGui.Selectable(summary.Length == 0 ? "Placement" : $"Placement · {summary}"))
             OpenPlacement(rule.Id);
-    }
-
-    /// <summary>
-    /// The courier destination chooser: one menu per character the source can send to, holding its
-    /// bags and retainers. Shared by the stock browser and the line menu.
-    /// </summary>
-    internal void DrawCourierDestinations(
-        QuartermasterRuntimeSnapshot runtime,
-        Action<OwnerScope, ulong?> choose,
-        OwnerScope? current = null,
-        ulong? currentRetainer = null,
-        string? controlPrefix = null,
-        OwnerScope? source = null) =>
-        DrawContainerMenus(runtime, courier.Destinations(runtime, source), choose, current, currentRetainer, controlPrefix, "Send to");
-
-    /// <summary>One menu per character holding its bags and retainers in game order; the current pick is checked.</summary>
-    private void DrawContainerMenus(
-        QuartermasterRuntimeSnapshot runtime,
-        IEnumerable<OwnerScope> characters,
-        Action<OwnerScope, ulong?> choose,
-        OwnerScope? current,
-        ulong? currentRetainer,
-        string? controlPrefix,
-        string verb)
-    {
-        foreach (var character in characters)
-        {
-            var key = character.LocalContentId!.Value;
-            var here = current?.Matches(character) == true;
-            var target = character;
-            var open = ImGui.BeginMenu($"{CourierSession.CharacterLabel(character)}##courier:{key}");
-            if (controlPrefix is not null)
-                reviewRegistry.RegisterLastButton($"{controlPrefix}.{key}.bags", $"{verb} {character.CharacterName} · Bags", true,
-                    () => choose(target, null), "Available");
-            if (!open)
-            {
-                // A closed submenu still offers its retainers to the agent bridge, on the submenu's own row.
-                if (controlPrefix is not null)
-                    foreach (var closed in CourierSession.Retainers(runtime, character))
-                    {
-                        var closedId = closed.RetainerId;
-                        reviewRegistry.RegisterLastButton($"{controlPrefix}.{key}.{closedId}", $"{verb} {character.CharacterName} · {closed.RetainerName}", true,
-                            () => choose(target, closedId), "Available");
-                    }
-                continue;
-            }
-            if (ImGui.MenuItem($"Bags##courier:{key}:bags", string.Empty, here && currentRetainer is null))
-                choose(character, null);
-            foreach (var retainer in CourierSession.Retainers(runtime, character))
-            {
-                if (ImGui.MenuItem($"{retainer.RetainerName}##courier:{key}:{retainer.RetainerId}", string.Empty, here && currentRetainer == retainer.RetainerId))
-                    choose(character, retainer.RetainerId);
-                var retainerId = retainer.RetainerId;
-                if (controlPrefix is not null)
-                    reviewRegistry.RegisterLastButton($"{controlPrefix}.{key}.{retainerId}", $"{verb} {character.CharacterName} · {retainer.RetainerName}", true,
-                        () => choose(target, retainerId), "Available");
-            }
-            ImGui.EndMenu();
-        }
     }
 
     internal bool HasCourierDestinations(QuartermasterRuntimeSnapshot runtime, OwnerScope? source = null) =>

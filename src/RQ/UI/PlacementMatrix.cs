@@ -205,6 +205,12 @@ internal sealed class PlacementMatrix<TKey>
     private ulong target = PlacementEdits.AnySpace;
     private bool showAnySpace = true;
     private readonly DalamudSelectionBar selectionBar;
+    /// <summary>Picks the destination the selection-bar actions target; a bridge request opens it on the bar's next draw.</summary>
+    private readonly DalamudContainerPicker targetPicker;
+    private readonly DalamudContainerPickerControls<ulong> targetPickerControls;
+    private bool targetPickerOpenRequested;
+    // Set by Draw each frame: a shown retainer's observed space and contents, for the target picker.
+    private Func<ulong, CourierContainer?> describeColumn = _ => null;
 
     // Set by Draw each frame; bridge actions registered this frame use it too.
     private Func<IReadOnlyList<(TKey Key, StowageRoutingPolicy Routing)>, bool> applyRouting = _ => false;
@@ -233,6 +239,15 @@ internal sealed class PlacementMatrix<TKey>
         this.emptyText = emptyText;
         this.registry = registry;
         selectionBar = new($"{surfaceId}.selection-bar");
+        targetPicker = new($"##{surfaceId}.target-picker");
+        targetPickerControls = new()
+        {
+            Container = (container, highlighted, highlight) => registry.RegisterLastSelectable($"{surfaceId}.target.picker.container.{container.Key}",
+                $"Highlight {container.Label}", true, highlighted, highlight,
+                container.Capacity <= 0 ? null : container.Free is { } free ? DalamudFreeSlots.Text(free) : "Not observed"),
+            Add = (container, add) => registry.RegisterLastButton($"{surfaceId}.target.picker.add",
+                $"Make {container.Label} the destination the selection-bar actions target", true, add, container.Label),
+        };
     }
 
     public int SelectedCount => selected.Count;
@@ -256,13 +271,16 @@ internal sealed class PlacementMatrix<TKey>
     /// <param name="columns">The shown character's retainers in display order; Any space follows them.</param>
     /// <param name="apply">Applies changed destinations through the surface's edit path; returns false when refused.</param>
     /// <param name="anySpace">Whether the shown character offers Any space; without it the column and target are omitted.</param>
+    /// <param name="describe">A shown retainer's observed space and contents, for the target picker; null when unknown.</param>
     public void Draw(
         IReadOnlyList<PlacementMatrixRow<TKey>> allRows,
         IReadOnlyList<PlacementMatrixRow<TKey>> visibleRows,
         IReadOnlyList<PlacementMatrixColumn> columns,
         Func<IReadOnlyList<(TKey Key, StowageRoutingPolicy Routing)>, bool> apply,
-        bool anySpace = true)
+        bool anySpace = true,
+        Func<ulong, CourierContainer?>? describe = null)
     {
+        describeColumn = describe ?? (_ => null);
         applyRouting = apply;
         operateHomes = null;
         showAnySpace = anySpace;
@@ -275,12 +293,15 @@ internal sealed class PlacementMatrix<TKey>
     /// <paramref name="operate"/> with its target retainer (0 for the whole-row operations), its cap (SetCap; null
     /// clears) and the rows it applies to; it returns false when refused.
     /// </summary>
+    /// <param name="describe">A shown retainer's observed space and contents, for the target picker; null when unknown.</param>
     public void DrawHomes(
         IReadOnlyList<PlacementMatrixRow<TKey>> allRows,
         IReadOnlyList<PlacementMatrixRow<TKey>> visibleRows,
         IReadOnlyList<PlacementMatrixColumn> columns,
-        Func<PlacementOperation, ulong, int?, IReadOnlyList<TKey>, bool> operate)
+        Func<PlacementOperation, ulong, int?, IReadOnlyList<TKey>, bool> operate,
+        Func<ulong, CourierContainer?>? describe = null)
     {
+        describeColumn = describe ?? (_ => null);
         applyRouting = _ => false;
         operateHomes = operate;
         showAnySpace = false;
@@ -521,27 +542,52 @@ internal sealed class PlacementMatrix<TKey>
         return applyRouting(changes) ? changes.Length : -1;
     }
 
+    private static string TargetKey(ulong retainerId) =>
+        retainerId == PlacementEdits.AnySpace ? ContainerPicks.AnyKey : retainerId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>The shown retainers as picker choices with their space and contents, then Any space when offered.</summary>
+    private DalamudContainerGroup<ulong>[] TargetChoices(IReadOnlyList<PlacementMatrixColumn> columns)
+    {
+        var choices = columns.Select(column => describeColumn(column.RetainerId) is { } container
+                ? new DalamudContainerChoice<ulong>(TargetKey(column.RetainerId), column.Name, column.RetainerId)
+                {
+                    Capacity = container.Capacity,
+                    Free = container.Free,
+                    Contents = container.Contents,
+                }
+                : new DalamudContainerChoice<ulong>(TargetKey(column.RetainerId), column.Name, column.RetainerId)
+                {
+                    Capacity = CourierSession.RetainerSlots,
+                    Free = column.FreeSlots,
+                })
+            .ToList();
+        if (showAnySpace)
+            choices.Add(new(ContainerPicks.AnyKey, TransferPresentation.AnySpaceLabel, PlacementEdits.AnySpace));
+        return [new DalamudContainerGroup<ulong>("shown", string.Empty, choices)];
+    }
+
     private void DrawTargetCombo(IReadOnlyList<PlacementMatrixColumn> columns)
     {
-        DalamudUiLayout.SameLineIfFits(new string('x', 18));
-        ImGui.SetNextItemWidth(150f * ImGuiHelpers.GlobalScale);
-        if (ImGui.BeginCombo($"##{surfaceId}.target", TargetName(columns, target)))
+        var width = 150f * ImGuiHelpers.GlobalScale;
+        DalamudUiLayout.SameLineIfFits(width);
+        targetPicker.DrawCombo(TargetName(columns, target), width, container: TargetKey(target));
+        if (targetPickerOpenRequested)
         {
-            foreach (var column in columns)
-                if (ImGui.Selectable($"{column.Name}##target-{column.RetainerId}", column.RetainerId == target))
-                    target = column.RetainerId;
-            if (showAnySpace && ImGui.Selectable($"{TransferPresentation.AnySpaceLabel}##target-any", target == PlacementEdits.AnySpace))
-                target = PlacementEdits.AnySpace;
-            ImGui.EndCombo();
+            targetPickerOpenRequested = false;
+            targetPicker.Open(container: TargetKey(target), at: new Vector2(ImGui.GetItemRectMin().X, ImGui.GetItemRectMax().Y));
         }
+        var (comboMin, comboMax) = (ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
+        registry.RegisterLastButton($"{surfaceId}.target.open", "Open the picker of the destination the selection-bar actions target",
+            true, () => targetPickerOpenRequested = true, TargetName(columns, target));
+        targetPicker.Draw(() => TargetChoices(columns), pick => target = pick.Value, "Choose", controls: targetPickerControls);
 
         var names = showAnySpace ? columns.Select(column => column.Name).Append(TransferPresentation.AnySpaceLabel) : columns.Select(column => column.Name);
         registry.Register(
             $"{surfaceId}.target",
             "Choose the destination the selection-bar actions target",
             AgentBridgeUiControlKind.Input,
-            ImGui.GetItemRectMin(),
-            ImGui.GetItemRectMax(),
+            comboMin,
+            comboMax,
             enabled: true,
             selected: false,
             TargetName(columns, target),

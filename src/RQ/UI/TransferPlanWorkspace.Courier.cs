@@ -21,7 +21,6 @@ namespace RQ.UI;
 /// </summary>
 internal sealed partial class TransferPlanWorkspace
 {
-    private const string PlacePickerPopup = "courier-place-picker";
     /// <summary>The trailing column: the line menu's … and its always-visible ×.</summary>
     private const float CourierMenuWidth = 60f;
     private float courierWhoWidth;
@@ -46,11 +45,10 @@ internal sealed partial class TransferPlanWorkspace
     private string afterEditText = string.Empty;
     /// <summary>Target text that did not read as bounds, by place: shown until fixed while the stored bounds stay.</summary>
     private readonly Dictionary<string, string> rejectedTargets = [];
+    /// <summary>The list's "+ Other container…" picker; one is open at a time, in its line's ID scope.</summary>
+    private readonly DalamudContainerPicker placePicker = new("courier-place-picker");
     /// <summary>A place picker the agent bridge asked to open; it opens on the line's next draw.</summary>
     private Guid? pickerOpenRequest;
-    private OwnerScope? pickerCharacter;
-    private (bool Chosen, ulong? Retainer) pickerContainer;
-    private bool pickerClose;
 
     private DalamudTableProjection<TransferWorkbenchRow> CreateCourierTable() => new(
     [
@@ -169,32 +167,23 @@ internal sealed partial class TransferPlanWorkspace
         var rule = row.Rule;
         var key = CourierKey(rule.Id);
         EnsureCourierSeen(row);
-        var cell = ImGui.GetCursorPos();
-        var style = ImGui.GetStyle();
-        var rowTop = ImGui.GetCursorScreenPos().Y - style.CellPadding.Y;
-        var open = courierList.DrawLead(key, CourierException(row));
-        var expanderHovered = ImGui.IsItemHovered();
-        reviewRegistry.RegisterLastButton(
-            $"quartermaster.courier.line.expand.{rule.Id:N}",
-            $"{(open ? "Collapse" : "Expand")} the places of {rule.ItemName}",
-            true,
-            () => courierList.Toggle(key),
-            open ? "Expanded" : "Collapsed");
-        ImGui.SetCursorPos(cell);
-        // The selection target goes after the expander, which keeps its clicks.
-        var targetHovered = false;
-        if (drawingRows && drawingRowKeys is { } keys && (uint)drawingRowIndex < (uint)keys.Length && keys[drawingRowIndex] == rule.Id)
-        {
-            DalamudTableSelectionRenderer.DrawRow(selection, keys, drawingRowIndex, $"##courier-select:{key}",
-                new Vector2(0, ImGui.GetFrameHeight()));
-            targetHovered = ImGui.IsItemHovered();
-        }
         // A double-click anywhere on the item row opens or closes it, except on its own buttons or the trailing menu column.
-        if (!expanderHovered)
-            courierList.ToggleOnDoubleClick(key, rowTop, ImGui.GetFrameHeight() + (style.CellPadding.Y * 2f),
-                ImGui.GetWindowPos().X + ImGui.GetWindowContentRegionMax().X - CourierMenuWidth - 4f, targetHovered);
-        ImGui.SetCursorPos(new Vector2(cell.X + DalamudDestinationList.LeadWidth(), cell.Y));
-        ImGui.AlignTextToFramePadding();
+        var open = courierList.DrawEntryCell(key, CourierException(row),
+            ImGui.GetWindowPos().X + ImGui.GetWindowContentRegionMax().X - CourierMenuWidth - 4f,
+            expanded => reviewRegistry.RegisterLastButton(
+                $"quartermaster.courier.line.expand.{rule.Id:N}",
+                $"{(expanded ? "Collapse" : "Expand")} the places of {rule.ItemName}",
+                true,
+                () => courierList.Toggle(key),
+                expanded ? "Expanded" : "Collapsed"),
+            () =>
+            {
+                if (!drawingRows || drawingRowKeys is not { } keys || (uint)drawingRowIndex >= (uint)keys.Length || keys[drawingRowIndex] != rule.Id)
+                    return false;
+                DalamudTableSelectionRenderer.DrawRow(selection, keys, drawingRowIndex, $"##courier-select:{key}",
+                    new Vector2(0, ImGui.GetFrameHeight()));
+                return ImGui.IsItemHovered();
+            });
         ImGui.TextUnformatted(rule.ItemName);
         if (rule.Quality != ItemQualityPolicy.Any)
             Tag(TransferPresentation.QualityLabel(rule.Quality));
@@ -534,7 +523,7 @@ internal sealed partial class TransferPlanWorkspace
     /// Containers a line can add, by character: none already listed on it. Characters and containers
     /// holding the item come first, most units first.
     /// </summary>
-    private (OwnerScope Character, CourierContainer[] Containers)[] PlaceChoices(TransferWorkbenchRow row, CourierAllocation allocation) =>
+    private DalamudContainerGroup<ContainerPick>[] PlaceChoices(TransferWorkbenchRow row, CourierAllocation allocation) =>
         courier.DestinationCharacters(row.Runtime)
             .Select(character => (Character: character, Containers: courier.Containers(row.Runtime, character, row.Rule.ItemId, row.Rule.Quality)
                 .Where(container => !allocation.Places.Any(spot => spot.Retainer == container.Retainer && spot.Character.Matches(character)))
@@ -542,6 +531,7 @@ internal sealed partial class TransferPlanWorkspace
                 .ToArray()))
             .Where(choice => choice.Containers.Length > 0)
             .OrderByDescending(choice => choice.Containers.Sum(container => (long)(container.Has ?? 0)))
+            .Select(choice => ContainerPicks.Group(choice.Character, choice.Containers))
             .ToArray();
 
     /// <summary>
@@ -576,7 +566,7 @@ internal sealed partial class TransferPlanWorkspace
             return;
         var label = holders.Length > 0 ? "+ Other container…" : "+ Add container…";
         chips.Next(DalamudDestinationList.ChipWidth(label, string.Empty));
-        var clicked = DalamudDestinationList.DrawChip("add-place", label, string.Empty, QuartermasterPalette.Info);
+        placePicker.DrawChip(label, QuartermasterPalette.Info);
         var ruleId = rule.Id;
         reviewRegistry.RegisterLastButton(
             $"quartermaster.courier.place.add.{ruleId:N}",
@@ -584,15 +574,17 @@ internal sealed partial class TransferPlanWorkspace
             true,
             () => pickerOpenRequest = ruleId,
             "Available");
-        if (clicked || pickerOpenRequest == ruleId)
+        if (pickerOpenRequest == ruleId)
         {
             pickerOpenRequest = null;
-            pickerCharacter = null;
-            pickerContainer = default;
-            pickerClose = false;
-            ImGui.OpenPopup(PlacePickerPopup);
+            placePicker.Open(at: new Vector2(ImGui.GetItemRectMin().X, ImGui.GetItemRectMax().Y));
         }
-        DrawPlacePicker(row, choices);
+        // The chosen container joins the line as a pool.
+        placePicker.Draw(() => choices,
+            pick => MutateCourierLine(row, line => line.WithPlace(pick.Value.Character, pick.Value.Retainer)),
+            showHas: true,
+            controls: ContainerPicks.Controls(reviewRegistry, "quartermaster.courier.picker",
+                pick => $"Add {ContainerPicks.Label(pick)} to {rule.ItemName}"));
     }
 
     /// <summary>A holder chip's name part: "+ Banshee · Grungler-perfected".</summary>
@@ -621,240 +613,6 @@ internal sealed partial class TransferPlanWorkspace
             PlaceLabel(runtime, holder));
         if (clicked)
             Add();
-    }
-
-    /// <summary>The list's place picker: the chosen container joins the line as a pool.</summary>
-    private void DrawPlacePicker(TransferWorkbenchRow row, (OwnerScope Character, CourierContainer[] Containers)[] choices) =>
-        DrawContainerPicker(PlacePickerPopup, "quartermaster.courier.picker", choices, showHas: true,
-            (character, retainer) => MutateCourierLine(row, line => line.WithPlace(character, retainer)),
-            (character, name) => $"Add {character.CharacterName} · {name} to {row.Rule.ItemName}");
-
-    /// <summary>
-    /// Picks a container: a character, then one of its containers with its free space (and units of the
-    /// item when <paramref name="showHas"/>), beside everything the highlighted container holds. Shared by
-    /// the list's place picker and the matrix's column and row pickers. Closes itself when nothing is left
-    /// to pick.
-    /// </summary>
-    private void DrawContainerPicker(
-        string popup,
-        string ids,
-        (OwnerScope Character, CourierContainer[] Containers)[] choices,
-        bool showHas,
-        Action<OwnerScope, ulong?> add,
-        Func<OwnerScope, string, string> addDescription)
-    {
-        if (!DalamudOwnedPopup.BeginOpaquePopup(popup))
-            return;
-        if (pickerClose || choices.Length == 0)
-        {
-            pickerClose = false;
-            ImGui.CloseCurrentPopup();
-            ImGui.EndPopup();
-            return;
-        }
-        var scale = ImGuiHelpers.GlobalScale;
-        var current = choices.FirstOrDefault(choice => pickerCharacter is { } chosen && choice.Character.Matches(chosen));
-        if (current.Character is null)
-        {
-            current = choices[0];
-            pickerCharacter = current.Character;
-            pickerContainer = default;
-        }
-        var highlighted = (pickerContainer.Chosen ? current.Containers.FirstOrDefault(container => container.Retainer == pickerContainer.Retainer) : null)
-                          ?? current.Containers[0];
-        void Choose(OwnerScope character)
-        {
-            pickerCharacter = character;
-            pickerContainer = default;
-        }
-        void Add(OwnerScope character, ulong? retainer)
-        {
-            add(character, retainer);
-            pickerClose = true;
-        }
-
-        var height = 260f * scale;
-        if (ImGui.BeginChild("##picker-containers", new Vector2(330f * scale, height)))
-        {
-            ImGui.SetNextItemWidth(-1);
-            ImGui.SetNextWindowBgAlpha(1f);
-            if (ImGui.BeginCombo("##picker-character", CourierSession.CharacterLabel(current.Character)))
-            {
-                foreach (var choice in choices)
-                {
-                    var character = choice.Character;
-                    var picked = character.Matches(current.Character);
-                    if (ImGui.Selectable($"{CourierSession.CharacterLabel(character)}##picker:{character.LocalContentId}", picked))
-                        Choose(character);
-                    reviewRegistry.RegisterLastSelectable($"{ids}.character.{character.LocalContentId}",
-                        $"Show the containers of {character.CharacterName}", true, picked, () => Choose(character), picked ? "Selected" : "Available");
-                }
-                ImGui.EndCombo();
-            }
-            else
-            {
-                // A closed selector still offers its characters to the agent bridge, on the selector's own row.
-                foreach (var choice in choices)
-                {
-                    var character = choice.Character;
-                    var picked = character.Matches(current.Character);
-                    reviewRegistry.RegisterLastSelectable($"{ids}.character.{character.LocalContentId}",
-                        $"Show the containers of {character.CharacterName}", true, picked, () => Choose(character), picked ? "Selected" : "Available");
-                }
-            }
-            if (ImGui.BeginTable("##picker-container-table", showHas ? 3 : 2,
-                    ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.ScrollY))
-            {
-                ImGui.TableSetupColumn("Container", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Free slots", ImGuiTableColumnFlags.WidthFixed, 104f * scale);
-                if (showHas)
-                    ImGui.TableSetupColumn("Has", ImGuiTableColumnFlags.WidthFixed, 64f * scale);
-                ImGui.TableSetupScrollFreeze(0, 1);
-                ImGui.TableHeadersRow();
-                foreach (var container in current.Containers)
-                {
-                    var character = current.Character;
-                    var retainer = container.Retainer;
-                    ImGui.TableNextRow();
-                    ImGui.TableNextColumn();
-                    var isHighlighted = ReferenceEquals(container, highlighted);
-                    if (ImGui.Selectable($"{container.Name}##picker-container:{retainer?.ToString(CultureInfo.InvariantCulture) ?? "bags"}", isHighlighted,
-                            ImGuiSelectableFlags.SpanAllColumns | ImGuiSelectableFlags.AllowDoubleClick))
-                    {
-                        pickerContainer = (true, retainer);
-                        if (ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
-                            Add(character, retainer);
-                    }
-                    reviewRegistry.RegisterLastSelectable(
-                        $"{ids}.container.{character.LocalContentId}.{retainer?.ToString(CultureInfo.InvariantCulture) ?? "bags"}",
-                        $"Highlight {character.CharacterName} · {container.Name}",
-                        true,
-                        isHighlighted,
-                        () => pickerContainer = (true, retainer),
-                        container.Free is { } free ? $"{free} free" : "Not observed");
-                    ImGui.TableNextColumn();
-                    FreeSlotsBar.Draw(container.Capacity, container.Free);
-                    if (showHas)
-                    {
-                        ImGui.TableNextColumn();
-                        RightAlignedLine(container.Has is > 0 and var has ? has.ToString("N0") : "—", container.Has is > 0 ? null : QuartermasterPalette.Dim);
-                    }
-                }
-                ImGui.EndTable();
-            }
-        }
-        ImGui.EndChild();
-
-        ImGui.SameLine();
-        if (ImGui.BeginChild("##picker-contents", new Vector2(250f * scale, height)))
-        {
-            var title = highlighted.Stacks is { } stacks
-                ? $"{highlighted.Name} · {stacks:N0} stack{(stacks == 1 ? string.Empty : "s")}"
-                : highlighted.Name;
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted(title);
-            const string addLabel = "Add##picker-add";
-            ImGui.SameLine(Math.Max(ImGui.GetCursorPosX(), ImGui.GetContentRegionMax().X - Franthropy.Dalamud.UI.Layout.DalamudUiLayout.ButtonWidth("Add")));
-            var character = current.Character;
-            var retainer = highlighted.Retainer;
-            if (ImGui.Button(addLabel))
-                Add(character, retainer);
-            reviewRegistry.RegisterLastButton($"{ids}.add", addDescription(character, highlighted.Name), true,
-                () => Add(character, retainer), $"{character.CharacterName} · {highlighted.Name}");
-            ImGui.Separator();
-            if (ImGui.BeginTable("##picker-content-table", 2, ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY))
-            {
-                ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Quantity", ImGuiTableColumnFlags.WidthFixed, 64f * scale);
-                foreach (var (name, quantity) in highlighted.Contents)
-                {
-                    ImGui.TableNextRow();
-                    ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(name);
-                    ImGui.TableNextColumn();
-                    RightAlignedLine(quantity.ToString("N0"), null);
-                }
-                ImGui.EndTable();
-            }
-        }
-        ImGui.EndChild();
-        ImGui.EndPopup();
-    }
-
-    /// <summary>Right-aligned text in a plain (non-frame) row, as in the picker's tables.</summary>
-    private static void RightAlignedLine(string text, Vector4? color)
-    {
-        var offset = ImGui.GetContentRegionAvail().X - ImGui.CalcTextSize(text).X;
-        if (offset > 0)
-            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + offset);
-        if (color is { } value)
-            ImGui.TextColored(value, text);
-        else
-            ImGui.TextUnformatted(text);
-    }
-}
-
-/// <summary>A container's free space at a glance: a small fill bar, then "N free"; a dash when never observed.</summary>
-internal static class FreeSlotsBar
-{
-    private static readonly Vector4 Red = new(1f, .45f, .4f, 1f);
-    private static readonly Vector4 FullChip = new(.16f, .03f, .03f, 1f);
-
-    /// <summary>Under this many free slots a container reads as filling up (amber).</summary>
-    internal const int Tight = 75;
-
-    /// <summary>Under this many free slots a container reads as nearly full (red).</summary>
-    internal const int Low = 20;
-
-    internal static Vector4 Color(int free) =>
-        free < Low ? Red : free < Tight ? QuartermasterPalette.Amber : QuartermasterPalette.Green;
-
-    internal static string Text(int free) => $"{free:N0} free";
-
-    /// <summary>
-    /// Paints "N free" with its top-left at <paramref name="min"/> without taking layout space: amber when
-    /// filling up, red when nearly full, red on a dark chip when full, else <paramref name="plenty"/>.
-    /// </summary>
-    internal static void PaintText(Vector2 min, int free, Vector4? plenty = null)
-    {
-        var text = Text(free);
-        var draw = ImGui.GetWindowDrawList();
-        if (free <= 0)
-        {
-            var pad = new Vector2(3f, 0f) * ImGuiHelpers.GlobalScale;
-            draw.AddRectFilled(min - pad, min + ImGui.CalcTextSize(text) + pad, ImGui.GetColorU32(FullChip), 2f * ImGuiHelpers.GlobalScale);
-        }
-        var color = free < Tight ? Color(free) : plenty ?? ImGui.GetStyle().Colors[(int)ImGuiCol.Text];
-        draw.AddText(min, ImGui.GetColorU32(color), text);
-    }
-
-    internal static void Draw(int capacity, int? free, bool withText = true)
-    {
-        if (free is not { } left)
-        {
-            ImGui.TextDisabled("—");
-            return;
-        }
-        var size = new Vector2(40f, 6f) * ImGuiHelpers.GlobalScale;
-        var line = ImGui.GetTextLineHeight();
-        var origin = ImGui.GetCursorScreenPos();
-        Paint(new Vector2(origin.X, origin.Y + ((line - size.Y) / 2f)), size, capacity, left);
-        ImGui.Dummy(new Vector2(size.X, line));
-        if (!withText)
-            return;
-        ImGui.SameLine();
-        var start = ImGui.GetCursorScreenPos();
-        PaintText(start, left);
-        ImGui.Dummy(ImGui.CalcTextSize(Text(left)));
-    }
-
-    /// <summary>Paints the bar at <paramref name="min"/> without taking layout space: the used share filled.</summary>
-    internal static void Paint(Vector2 min, Vector2 size, int capacity, int free)
-    {
-        var used = capacity <= 0 ? 1f : Math.Clamp((capacity - free) / (float)capacity, 0f, 1f);
-        var draw = ImGui.GetWindowDrawList();
-        draw.AddRectFilled(min, min + size, ImGui.GetColorU32(ImGuiCol.FrameBg));
-        draw.AddRectFilled(min, new Vector2(min.X + (size.X * used), min.Y + size.Y), ImGui.GetColorU32(Color(free)));
     }
 }
 
