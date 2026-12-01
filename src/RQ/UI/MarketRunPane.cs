@@ -20,7 +20,7 @@ namespace RQ.UI;
 /// <summary>
 /// Side pane of the Market tab: the run bar, one row per planned or reserved item, and the craft export.
 /// </summary>
-internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, string configDirectory,
+internal sealed partial class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, string configDirectory,
     MarketMafiosoSavedJobClient importer)
 {
     // Pane widths at which the Listed and Goes to columns join Item | Reserve | Craft.
@@ -63,7 +63,6 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
     internal MarketRunHistoryWindow? History { get; set; }
     /// <summary>Opens the Market Placement view, filtered to the named item when given.</summary>
     internal Action<uint>? OpenItem { get; set; }
-    internal Action<string?>? OpenPlacement { get; set; }
     internal AgentBridgeUiReviewRegistry? Registry { get; set; }
 
     internal IReadOnlyList<MarketRunItem> Items(QuartermasterRuntimeSnapshot runtime, ListingPlanDraftSession session)
@@ -104,8 +103,13 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         }
         else run = MarketRunPlanner.Evaluate(plan, runtime.Browser);
         stowByItem = [];
-        // Only this plan's items stow or relocate; placement for other items is never the run's business.
-        var placements = MarketRunPlanner.PlanPlacements(plan, PlacementCatalog.OwnerPlacements(runtime.State, runtime.Owner));
+        var localStows = new List<ReserveArrivals.LocalStow>();
+        // Only this plan's items stow or relocate; placement for other items is never the run's business. A
+        // multi-character run stows by the plan owner's chain filtered to this character's retainers, exactly as the
+        // executor hands it to each character's market run (D7), so the preview and the run agree.
+        var placements = MarketRunPlanner.PlanPlacements(plan, multi is not null
+            ? MultiCharacterMarketRunExecutor.PlanOwnerPlacements(runtime.State, view.Owner, local)
+            : PlacementCatalog.OwnerPlacements(runtime.State, runtime.Owner));
         var bags = MarketRunPlanner.ProjectedStowRequests(plan.Id, placements, run, runtime.Browser.Items
             .SelectMany(i => i.Stacks).Where(s => s.ScopeKind == BrowserScopeKind.Player)
             .Select(s => (s.ItemId, s.Quality == FfxivItemQuality.HQ, s.Quantity)), runtime.Owner);
@@ -120,17 +124,31 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
             var stowed = PlacementRouter.LocalBatch(bags, runtime.Retainers, runtime.Owner, Stack, DateTime.UtcNow);
             var moved = moves.Count == 0 ? 0
                 : PlacementRouter.LocalBatch(bags.Concat(moves), runtime.Retainers, runtime.Owner, Stack, DateTime.UtcNow).PlannedQuantity - stowed.PlannedQuantity;
-            foreach (var route in stowed.Routes.Where(r => r.RoutedQuantity > 0))
+            var outboundLeft = new Dictionary<(uint ItemId, ItemQualityPolicy Quality), int>();
+            foreach (var route in stowed.Routes.Where(r => r.RoutedQuantity > 0 || r.RemainingQuantity > 0))
             {
                 if (placements.FirstOrDefault(r => r.Id == route.Request.SourceRuleId) is not { } rule) continue;
                 var itemKey = (rule.ItemId, rule.Quality);
-                stowByItem[itemKey] = stowByItem.GetValueOrDefault(itemKey) + route.RoutedQuantity;
+                // Units the courier carries away from this character are not also stowed here: they come off what has
+                // nowhere to go first, then off the last-ranked homes.
+                if (!outboundLeft.TryGetValue(itemKey, out var outbound))
+                    outbound = post?.Outbound(local, itemKey.ItemId, itemKey.Quality).Sum(t => t.Quantity) ?? 0;
+                var remaining = route.RemainingQuantity;
+                var off = Math.Min(outbound, remaining);
+                remaining -= off;
+                outbound -= off;
+                var allocations = route.Allocations.Select(a => (a.RetainerId, a.Quantity)).ToList();
+                for (var index = allocations.Count - 1; index >= 0 && outbound > 0; index--)
+                {
+                    off = Math.Min(outbound, allocations[index].Quantity);
+                    allocations[index] = (allocations[index].RetainerId, allocations[index].Quantity - off);
+                    outbound -= off;
+                }
+                outboundLeft[itemKey] = outbound;
+                stowByItem[itemKey] = stowByItem.GetValueOrDefault(itemKey) + allocations.Sum(a => a.Quantity);
+                localStows.Add(new ReserveArrivals.LocalStow(rule.ItemId, rule.Quality, rule.ItemName, runtime.Owner, allocations,
+                    remaining, route.Request.MaxStackSize));
             }
-            // Units the courier carries away from this character are not also stowed here.
-            if (post is not null)
-                foreach (var itemKey in stowByItem.Keys.ToArray())
-                    if (post.Outbound(local, itemKey.ItemId, itemKey.Quality).Sum(t => t.Quantity) is var outbound and > 0)
-                        stowByItem[itemKey] = Math.Max(0, stowByItem[itemKey] - outbound);
             run = run with
             {
                 StowUnits = stowByItem.Values.Sum(),
@@ -158,7 +176,14 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
                     routes);
             }
         }
+        supplyPlan = multi is { SupplyTransfers.Count: > 0 } ? Courier?.SupplyPlan(runtime, view, multi.SupplyTransfers) : null;
+        arrivals = ReserveArrivals.Build(supplyPlan, multi?.SupplyTransfers ?? [], Courier?.Locations(runtime) ?? [], localStows,
+            id => session.MaxStack(runtime.Browser, id));
+        planCharacters = PlanCharacters(runtime, view);
+        placementOwner = view.Owner;
         items = MarketRunPresentation.DisplayItems(run, draft);
+        destinations.Retain(items.Select(ItemKey));
+        selection.Retain(items.Select(ItemKey));
         export = MarketRunCraftExport.Export($"Market run {DateTime.Today:yyyy-MM-dd}", run.CraftQueue,
             resolveWorkshopProject, DateTime.UtcNow);
     }
@@ -227,21 +252,33 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         var s = ImGuiHelpers.GlobalScale;
         var gap = 14 * s;
         ImGui.BeginDisabled(reason is not null || startAfterSave is not null);
-        if (UiLayout.PrimaryButton("Start run##RQMarketRunStart", new Vector2(ImGui.CalcTextSize("Start run").X + (28 * s), 0)))
+        // A run that couriers between characters says how many trips it takes; a one-character run has none.
+        var startLabel = MultiCharacter && supplyPlan is { Trips.Length: > 0 } trips
+            ? $"Start run · {trips.Trips.Length:N0} trip{(trips.Trips.Length == 1 ? "" : "s")}"
+            : "Start run";
+        if (UiLayout.PrimaryButton($"{startLabel}##RQMarketRunStart", new Vector2(ImGui.CalcTextSize(startLabel).X + (28 * s), 0)))
             Start(runtime, session);
         ImGui.EndDisabled();
         if (reason is not null && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(reason);
 
         ImGui.SameLine(0, gap);
         DrawStat(ToList(out var listTooltip), "to list", QuartermasterPalette.Run, listTooltip);
-        if (multi is { SupplyTransfers.Count: > 0 })
+        if (MultiCharacter)
         {
             ImGui.SameLine(0, gap);
-            DrawStat(run.IsComplete ? multi.SupplyTransfers.Sum(t => (long)t.Quantity).ToString("N0") : "—", "via courier",
+            DrawStat(stowKnown && run.IsComplete && !arrivals.SupplyUnknown ? arrivals.HomeBoundUnits.ToString("N0") : "—", "arriving",
                 QuartermasterPalette.Courier, CourierTooltip());
+            if (run.IsComplete && !arrivals.SupplyUnknown && arrivals.UnplacedUnits > 0)
+            {
+                ImGui.SameLine(0, gap);
+                DrawStat(arrivals.UnplacedUnits.ToString("N0"), "unplaced", QuartermasterPalette.Amber, null);
+            }
         }
-        ImGui.SameLine(0, gap);
-        DrawStat(stowKnown && run.IsComplete ? run.StowUnits.ToString("N0") : "—", "to stow", QuartermasterPalette.Green, null);
+        else
+        {
+            ImGui.SameLine(0, gap);
+            DrawStat(stowKnown && run.IsComplete ? run.StowUnits.ToString("N0") : "—", "to stow", QuartermasterPalette.Green, null);
+        }
         ImGui.SameLine(0, gap);
         DrawStat(run.IsComplete ? run.CraftQueue.Sum(l => (long)l.Quantity).ToString("N0") : "—", "to craft",
             QuartermasterPalette.Amber, null);
@@ -771,39 +808,6 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
 
     // ---- Item table ------------------------------------------------------------------------------
 
-    private void DrawTable(QuartermasterRuntimeSnapshot runtime, ListingPlanDraftSession session, ListingPlanDraft draft,
-        IReadOnlyList<ListingRetainerRow> retainers, ulong? selectedRetainerId)
-    {
-        var width = ImGui.GetContentRegionAvail().X;
-        var paneClipMin = ImGui.GetWindowDrawList().GetClipRectMin();
-        var paneClipMax = ImGui.GetWindowDrawList().GetClipRectMax();
-        var showGoesTo = width >= GoesToColumnWidth;
-        var showListed = width >= ListedColumnWidth;
-        var layout = new RowLayout(showGoesTo ? 80 : 60, width < ReserveBarWidth);
-        var listedBar = DalamudSegmentBar.MeasureWidth(40);
-        var listedWidth = listedBar + 6 + ImGui.CalcTextSize("000/000").X;
-        var craftWidth = Math.Max(ImGui.CalcTextSize("Craft").X, ImGui.CalcTextSize("0,000").X);
-        if (!ImGui.BeginTable("RQMarketRunItems", 3 + (showListed ? 1 : 0) + (showGoesTo ? 1 : 0),
-            ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH)) return;
-        ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch, 1);
-        if (showListed) ImGui.TableSetupColumn("Listed", ImGuiTableColumnFlags.WidthFixed, listedWidth);
-        ImGui.TableSetupColumn("Reserve", ImGuiTableColumnFlags.WidthFixed, layout.Width);
-        ImGui.TableSetupColumn("Craft", ImGuiTableColumnFlags.WidthFixed, craftWidth);
-        if (showGoesTo) ImGui.TableSetupColumn("Goes to", ImGuiTableColumnFlags.WidthStretch, .8f);
-        DrawHeaders(showListed, showGoesTo);
-        var selected = retainers.FirstOrDefault(r => r.RetainerId == selectedRetainerId);
-        var noProject = export.WithoutWorkshopProject.Select(l => (l.ItemId, l.Quality)).ToHashSet();
-        var rows = new TableRows(runtime, session, draft, selected, noProject, layout, listedBar, showListed, showGoesTo,
-            width, paneClipMin, paneClipMax);
-        foreach (var item in items)
-            DrawRow(item, rows);
-        ImGui.EndTable();
-    }
-
-    private sealed record TableRows(QuartermasterRuntimeSnapshot Runtime, ListingPlanDraftSession Session, ListingPlanDraft Draft,
-        ListingRetainerRow? Selected, HashSet<(uint ItemId, ItemQualityPolicy Quality)> NoProject, RowLayout Layout,
-        float ListedBar, bool ShowListed, bool ShowGoesTo, float Width, Vector2 PaneClipMin, Vector2 PaneClipMax);
-
     /// <summary>
     /// A terraced item's planned price span, <c>800,000–920,000 · 4 terraces</c> (terraces per character); null when the
     /// item has one planned price.
@@ -816,103 +820,6 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         var terraces = planned.GroupBy(a => a.EffectiveOwner(draft.Owner).LocalContentId ?? 0)
             .Max(c => c.Select(a => a.UnitPrice).Distinct().Count());
         return $"{planned.Min(a => a.UnitPrice):N0}–{planned.Max(a => a.UnitPrice):N0}" + (terraces > 1 ? $" · {terraces} terraces" : "");
-    }
-
-    private void DrawRow(MarketRunItem item, TableRows rows)
-    {
-        var (runtime, session, draft, selected, noProject, layout, listedBar, showListed, showGoesTo, width, paneClipMin, paneClipMax) = rows;
-        ImGui.PushID($"{item.ItemId}:{item.Quality}");
-        ImGui.TableNextRow(); ImGui.TableNextColumn();
-        var sells = selected?.PlanRows.Any(r => r.Assignment.Enabled && r.Assignment.ItemId == item.ItemId && r.Assignment.Quality == item.Quality) == true ||
-            selected?.ObservedGroups.Any(g => g.ItemId == item.ItemId && g.Quality == item.Quality) == true;
-        if (sells) ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(new Vector4(.12f, .18f, .24f, .65f)));
-        var label = Label(item.ItemName, item.Quality);
-        ImGui.AlignTextToFramePadding();
-        var open = ImGui.TreeNodeEx(label + "###item", ImGuiTreeNodeFlags.NoTreePushOnOpen | ImGuiTreeNodeFlags.SpanAvailWidth);
-        if (ImGui.IsItemClicked(ImGuiMouseButton.Right)) OpenItem?.Invoke(item.ItemId);
-        if (ImGui.IsItemHovered())
-        {
-            var truncated = ImGui.CalcTextSize(label).X + ImGui.GetTreeNodeToLabelSpacing() > ImGui.GetItemRectSize().X;
-            var span = PriceSpan(draft, item);
-            if (truncated || span is not null)
-                ImGui.SetTooltip(truncated && span is not null ? $"{label}\n{span}" : span ?? label);
-        }
-        if (showListed) { ImGui.TableNextColumn(); DrawListed(item, listedBar); }
-        ImGui.TableNextColumn();
-        var reserve = draft.Reserves.FirstOrDefault(r => r.ItemId == item.ItemId && r.Quality == item.Quality);
-        DrawReserve(item, Flow(item), reserve, session, layout);
-        ImGui.TableNextColumn();
-        DrawCraft(item, noProject.Contains((item.ItemId, item.Quality)));
-        // The ranked homes across characters, in the order they take units.
-        var goesTo = PlacementCatalog.Find(runtime.State, runtime.Owner, item.ItemId, item.Quality) is { } placement
-            ? PlacementMatrixData.HomesSummary(runtime, placement.Homes, runtime.Owner)
-            : string.Empty;
-        if (showGoesTo) { ImGui.TableNextColumn(); DrawGoesTo(item, goesTo, "column"); }
-        if (open)
-        {
-            // A multi-character plan breaks the item down per character, as rows under it.
-            DrawCharacterRows(CharacterBreakdown(item), showListed, showGoesTo);
-            var frames = (showGoesTo ? 0 : 1) + (reserve is null ? 0 : 1) + (showListed ? 0 : 1);
-            if (frames == 0) { ImGui.PopID(); return; }
-            ImGui.TableNextRow(); ImGui.TableSetColumnIndex(0);
-            // Span columns without escaping the run pane's scrolling clip rectangle.
-            ImGui.PushClipRect(paneClipMin, paneClipMax, false);
-            if (ImGui.BeginChild("detail", new Vector2(width - 8, (ImGui.GetFrameHeightWithSpacing() * frames) + 4), false))
-            {
-                if (!showListed)
-                {
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextDisabled("Listed");
-                    ImGui.SameLine();
-                    DrawListed(item, listedBar);
-                }
-                if (!showGoesTo) DrawGoesTo(item, goesTo, "detail");
-                if (reserve is not null)
-                {
-                    var enabled = reserve.Enabled;
-                    if (ImGui.Checkbox("Reserve enabled", ref enabled)) session.SetReserveEnabled(reserve.Id, enabled);
-                    ImGui.SameLine();
-                    if (ImGui.SmallButton("Remove reserve rule")) session.RemoveReserve(reserve.Id);
-                }
-            }
-            ImGui.EndChild(); ImGui.PopClipRect();
-        }
-        ImGui.PopID();
-    }
-
-    private void DrawHeaders(bool showListed, bool showGoesTo)
-    {
-        ImGui.TableNextRow(ImGuiTableRowFlags.Headers);
-        var column = 0;
-        ImGui.TableSetColumnIndex(column++);
-        var cell = Header("Item");
-        if (!showGoesTo) DrawPlacementButton(cell);
-        if (showListed) { ImGui.TableSetColumnIndex(column++); ImGui.TableHeader("Listed"); }
-        ImGui.TableSetColumnIndex(column++);
-        var reserveCell = Header("Reserve");
-        var stays = QuartermasterPalette.Green;
-        var listings = QuartermasterPalette.Run;
-        // The courier key appears only when the run ships reserve units to another character.
-        var courier = flows.Values.Any(f => f.Outbound > 0);
-        var keyWidth = ImGui.CalcTextSize("stays").X + ImGui.CalcTextSize("to listings").X + 44 +
-                       (courier ? ImGui.CalcTextSize("courier").X + 22 : 0);
-        if (reserveCell.Width - reserveCell.Label >= keyWidth)
-        {
-            AfterHeader(reserveCell, 12); Swatch(stays); ImGui.SameLine(0, 4); ImGui.TextDisabled("stays");
-            ImGui.SameLine(0, 10); Swatch(listings); ImGui.SameLine(0, 4); ImGui.TextDisabled("to listings");
-            if (courier) { ImGui.SameLine(0, 10); Swatch(QuartermasterPalette.Courier); ImGui.SameLine(0, 4); ImGui.TextDisabled("courier"); }
-        }
-        else if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(courier
-                ? "Green stays in reserve · blue goes to listings · teal goes by courier"
-                : "Green stays in reserve · blue goes to listings");
-        ImGui.TableSetColumnIndex(column++);
-        ImGui.TableHeader("Craft");
-        if (showGoesTo)
-        {
-            ImGui.TableSetColumnIndex(column);
-            DrawPlacementButton(Header("Goes to"));
-        }
     }
 
     private readonly record struct HeaderCell(float X, float Width, float Label);
@@ -940,15 +847,6 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         ImGui.Dummy(new Vector2(size, ImGui.GetTextLineHeight()));
     }
 
-    private void DrawPlacementButton(HeaderCell cell)
-    {
-        if (OpenPlacement is not { } openPlacement) return;
-        AfterHeader(cell, 8);
-        if (ImGui.SmallButton("Placement##RQReservePlacement")) openPlacement(null);
-        Registry?.RegisterLastButton("quartermaster.listings.reserves.placement", "Open the Market placement view", true,
-            () => openPlacement(null), $"items={items.Count:N0}");
-    }
-
     /// <summary>Listed bar: green already in place, blue listed from the lister's own stock, teal listed from courier units.</summary>
     private void DrawListed(MarketRunItem item, float barWidth)
     {
@@ -971,93 +869,6 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
     private ItemFlow Flow(MarketRunItem item) => flows.TryGetValue((item.ItemId, item.Quality), out var flow)
         ? flow
         : new ItemFlow(item.RefillUnits is { IsKnown: true } refill ? refill.Value : 0, 0, 0, []);
-
-    /// <summary>One character's part of an item in a multi-character plan, after supply.</summary>
-    private sealed record CharacterItemRow(string Name, int? InPlace, int Planned, int Local, int Courier, int? Stays,
-        IReadOnlyList<(string Destination, int Units)> Outbound, int Short, bool Observed);
-
-    /// <summary>Each participating character's share of the item; empty for a single-character plan.</summary>
-    private IReadOnlyList<CharacterItemRow> CharacterBreakdown(MarketRunItem item)
-    {
-        if (multi is null || post is null || cachedDraft is not { } draft) return [];
-        var rows = new List<CharacterItemRow>();
-        foreach (var character in post.Runs)
-        {
-            var after = character.After.Find(item.ItemId, item.Quality);
-            var outbound = post.Outbound(character.Character, item.ItemId, item.Quality)
-                .GroupBy(t => t.Destination.CharacterName)
-                .Select(g => (g.Key, g.Sum(t => t.Quantity))).ToArray();
-            if (after is null && outbound.Length == 0) continue;
-            var before = character.Before.Find(item.ItemId, item.Quality);
-            rows.Add(new CharacterItemRow(character.Character.CharacterName,
-                before is null ? 0 : MarketRunPresentation.InPlaceUnits(character.Before, before),
-                after?.PlannedUnits ?? 0,
-                character.LocalUnits(item.ItemId, item.Quality),
-                character.CourierUnits(item.ItemId, item.Quality),
-                after?.ReserveAfterRun is { IsKnown: true } stays ? stays.Value : null,
-                outbound,
-                after?.UnfilledUnits is { IsKnown: true } unfilled ? unfilled.Value : 0,
-                true));
-        }
-        foreach (var character in multi.UnobservedCharacters)
-        {
-            var planned = draft.Assignments.Where(a => a.Enabled && a.ItemId == item.ItemId && a.Quality == item.Quality &&
-                ListingPlanCatalog.SameCharacter(a.EffectiveOwner(draft.Owner), character)).Sum(a => a.DesiredUnits);
-            if (planned > 0) rows.Add(new CharacterItemRow(character.CharacterName, null, planned, 0, 0, null, [], 0, false));
-        }
-        return rows;
-    }
-
-    /// <summary>One sub-row per character under an expanded item: listed and to list, then what its reserve keeps, ships and lacks.</summary>
-    private static void DrawCharacterRows(IReadOnlyList<CharacterItemRow> characters, bool showListed, bool showGoesTo)
-    {
-        var background = ImGui.GetColorU32(new Vector4(.07f, .08f, .10f, .55f));
-        foreach (var character in characters)
-        {
-            ImGui.TableNextRow();
-            ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, background);
-            ImGui.TableNextColumn();
-            ImGui.AlignTextToFramePadding();
-            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ImGui.GetTreeNodeToLabelSpacing());
-            ImGui.TextUnformatted(character.Name);
-            if (!character.Observed && ImGui.IsItemHovered()) ImGui.SetTooltip($"{character.Name} has not been observed on this client.");
-            if (showListed)
-            {
-                ImGui.TableNextColumn();
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextDisabled($"{(character.InPlace is { } units ? units.ToString("N0") : "—")}/{character.Planned:N0}");
-                if (character.Local > 0) { ImGui.SameLine(0, 6); ImGui.TextColored(QuartermasterPalette.Run, $"+{character.Local:N0}"); }
-                if (character.Courier > 0)
-                {
-                    ImGui.SameLine(0, 6);
-                    ImGui.TextColored(QuartermasterPalette.Courier, $"+{character.Courier:N0}");
-                    ImGui.SameLine(0, 3);
-                    CourierGlyph.Draw();
-                    if (ImGui.IsItemHovered()) ImGui.SetTooltip($"{character.Courier:N0} listed from courier-delivered units");
-                }
-            }
-            ImGui.TableNextColumn();
-            ImGui.AlignTextToFramePadding();
-            if (character.Stays is { } stays && (stays > 0 || character.Outbound.Count > 0))
-            {
-                ImGui.TextDisabled($"{stays:N0} stays");
-                foreach (var (destination, units) in character.Outbound)
-                {
-                    ImGui.SameLine(0, 5); ImGui.TextDisabled("·"); ImGui.SameLine(0, 5);
-                    ImGui.TextColored(QuartermasterPalette.Courier, $"{units:N0} → {destination}");
-                }
-            }
-            else if (character.Outbound.Count > 0)
-                ImGui.TextColored(QuartermasterPalette.Courier, string.Join(" · ", character.Outbound.Select(o => $"{o.Units:N0} → {o.Destination}")));
-            if (character.Short > 0)
-            {
-                if (character.Stays is not null || character.Outbound.Count > 0) { ImGui.SameLine(0, 5); ImGui.TextDisabled("·"); ImGui.SameLine(0, 5); }
-                ImGui.TextColored(QuartermasterPalette.Amber, $"{character.Short:N0} short");
-            }
-            ImGui.TableNextColumn();
-            if (showGoesTo) ImGui.TableNextColumn();
-        }
-    }
 
     private sealed class RowLayout
     {
@@ -1147,69 +958,6 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         else if (noProject) ImGui.SetTooltip("No workshop project; not included in the export.");
         else if (export.Capped.Any(l => l.ItemId == item.ItemId && l.Quality == item.Quality))
             ImGui.SetTooltip($"Export capped at {MarketRunCraftExport.MaxQuantity:N0}.");
-    }
-
-    /// <summary>
-    /// Where the run sends the item: units the courier ships to another character first ("17 ⇄ Dredgen"), then "N →"
-    /// and the local homes when the run stows here too, or the homes alone when nothing ships. Activating opens
-    /// Placement filtered to this item.
-    /// </summary>
-    private void DrawGoesTo(MarketRunItem item, string summary, string where)
-    {
-        ImGui.AlignTextToFramePadding();
-        var stow = run.IsComplete ? stowByItem.GetValueOrDefault((item.ItemId, item.Quality)) : 0;
-        var routes = run.IsComplete ? Flow(item).Routes : [];
-        if (routes.Count > 0)
-        {
-            ImGui.BeginGroup();
-            var first = true;
-            foreach (var destination in routes.GroupBy(t => t.Destination.CharacterName))
-            {
-                if (!first) { ImGui.SameLine(0, 4); ImGui.TextDisabled(","); ImGui.SameLine(0, 4); }
-                first = false;
-                ImGui.TextColored(QuartermasterPalette.Courier, destination.Sum(t => t.Quantity).ToString("N0"));
-                ImGui.SameLine(0, 3);
-                CourierGlyph.Draw();
-                ImGui.SameLine(0, 3);
-                ImGui.TextColored(QuartermasterPalette.Courier, ShortName(destination.Key));
-            }
-            ImGui.EndGroup();
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(string.Join("\n", routes.GroupBy(t => (t.Source.CharacterName, t.Destination.CharacterName))
-                    .Select(g => $"{g.Key.Item1} → {g.Key.Item2}: {g.Sum(t => t.Quantity):N0} {Label(item.ItemName, item.Quality)}")));
-            if (OpenPlacement is { } openFromRoute && ImGui.IsItemClicked()) openFromRoute(item.ItemName);
-            // Shipping is the whole story unless the run also stows some here.
-            if (stow <= 0)
-            {
-                if (OpenPlacement is { } open)
-                    Registry?.RegisterLastButton($"quartermaster.listings.reserves.goes-to.{where}.{item.ItemId}-{item.Quality}",
-                        $"Open placement for {Label(item.ItemName, item.Quality)}", true, () => open(item.ItemName),
-                        summary.Length == 0 ? "none" : summary);
-                return;
-            }
-            ImGui.SameLine(0, 5);
-            ImGui.TextDisabled("·");
-            ImGui.SameLine(0, 5);
-        }
-        if (stow > 0)
-        {
-            ImGui.TextColored(QuartermasterPalette.Run, $"{stow:N0} →");
-            ImGui.SameLine(0, 5);
-        }
-        if (OpenPlacement is not { } openPlacement)
-        {
-            ImGui.TextDisabled(summary);
-            return;
-        }
-        ImGui.PushStyleColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]);
-        var clicked = ImGui.Selectable($"{(summary.Length == 0 && where == "detail" ? "—" : summary)}##goes-to-{where}");
-        ImGui.PopStyleColor();
-        if (clicked) openPlacement(item.ItemName);
-        if (ImGui.IsItemHovered() && summary.Length > 0 && ImGui.CalcTextSize(summary).X > ImGui.GetItemRectSize().X)
-            ImGui.SetTooltip(summary);
-        Registry?.RegisterLastButton($"quartermaster.listings.reserves.goes-to.{where}.{item.ItemId}-{item.Quality}",
-            $"Open placement for {Label(item.ItemName, item.Quality)}", true, () => openPlacement(item.ItemName),
-            summary.Length == 0 ? "none" : summary);
     }
 
     // ---- Footer ----------------------------------------------------------------------------------

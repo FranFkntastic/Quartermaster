@@ -294,7 +294,7 @@ internal sealed partial class TransferPlanWorkspace
                 rule.Courier = line;
             });
         foreach (var id in affected)
-            courierExpansion.SetExpanded(CourierKey(id), true);
+            courierList.SetExpanded(CourierKey(id), true);
     }
 
     /// <summary>
@@ -312,7 +312,7 @@ internal sealed partial class TransferPlanWorkspace
             selectAffected: true,
             rule => rule.Courier = StockEditableLine(runtime, rule).WithPlace(at, retainerId));
         foreach (var id in affected)
-            courierExpansion.SetExpanded(CourierKey(id), true);
+            courierList.SetExpanded(CourierKey(id), true);
         return true;
     }
 
@@ -1346,6 +1346,9 @@ internal sealed partial class TransferPlanWorkspace
         {
             rows = table.Apply(isCourier ? CourierVisibleRows(projection) : projection.Rows, ImGui.TableGetSortSpecs());
         }
+        // Courier lines that need the user come first, keeping the table's sort within each group.
+        if (isCourier)
+            rows = CourierOrder(rows);
         // Apply returns the same list until the lines, sort or filters change; reuse the keys with it.
         if (!ReferenceEquals(drawingRowKeysSource, rows) || drawingRowKeys is null)
         {

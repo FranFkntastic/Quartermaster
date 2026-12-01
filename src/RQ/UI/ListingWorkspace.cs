@@ -32,6 +32,7 @@ internal sealed class ListingWorkspace
     private const float SplitterWidth = 6;
     private const float SlotsColumnWidth = 140;
     private const float StateColumnWidth = 200;
+    private const float RoomColumnWidth = 150;
     private const int StateColumn = 2;
     private const float BulkUnitsWidth = 46;
     private const float BulkPriceWidth = 84;
@@ -39,8 +40,6 @@ internal sealed class ListingWorkspace
     private readonly Func<uint, bool?> listability;
     private readonly RetainerRefreshCoordinator refresh;
     private readonly MarketRunPane runPane;
-    private readonly PlacementMatrix<(uint ItemId, ItemQualityPolicy Quality)> placement;
-    private bool placementView;
     private Guid? renamingPlanId;
     private string renameText = string.Empty;
     private string? renameIssue;
@@ -122,9 +121,7 @@ internal sealed class ListingWorkspace
         this.runtimeSnapshots = runtimeSnapshots;
         this.workbench = workbench; this.navigation = navigation; this.registry = registry; this.session = session;
         this.searchItems = searchItems; this.listability = listability; this.refresh = refresh; this.runPane = runPane;
-        placement = new("quartermaster.listings.placement", "Spare", registry);
         runPane.OpenItem = OpenItem;
-        runPane.OpenPlacement = OpenPlacement;
         runPane.Registry = registry;
         retainerTable = new(
         [
@@ -133,6 +130,10 @@ internal sealed class ListingWorkspace
                 Draw: r => ImGui.TextUnformatted($"{(workbench.IsListingExpanded(r.RetainerId) ? "v" : ">")} {(plainRetainerNames ? r.RetainerName : r.Label)}{(dirtyRetainers.Contains(r.RetainerId) ? " *" : string.Empty)}"), Id: "retainer"),
             new("Slots", SlotsColumnWidth, r => (r.PlannedSlots + r.UnplannedSlots).ToString(),
                 r => r.PlannedSlots + r.UnplannedSlots, Draw: DrawSlots, Id: "slots", SelectionTargetFraction: 1),
+            // Free slots now and once the run lands, from the same plans the run executes.
+            new("Room", RoomColumnWidth, r => RetainerRoom(r) is { Free: { } free } room ? RoomText(room, free) : string.Empty,
+                r => RetainerRoom(r)?.After ?? -1, Draw: r => { if (RetainerRoom(r) is { } room) DalamudDestinationList.DrawRoom(room); },
+                Id: "room", SelectionTargetFraction: 1),
             // No row target here: the open-in-game icon sits in this cell.
             // Never hideable: the open-in-game icon and its bridge control are drawn here.
             new("State", StateColumnWidth, r => r.State.Text, r => r.State.Rank,
@@ -289,12 +290,6 @@ internal sealed class ListingWorkspace
         timings.Section("listing table");
         DrawRefresh(all.Count == 0);
         DrawNavigationStatus();
-        if (placementView)
-        {
-            timings.Section("listing placement");
-            DrawPlacement(runtime, DrawSearch(ImGui.GetContentRegionAvail().X));
-            return;
-        }
         Market?.Update(runtime, all);
 
         // The Terracing dock spans the window under both panes; the panes keep the rest.
@@ -333,7 +328,10 @@ internal sealed class ListingWorkspace
         ImGui.SameLine(0, 0);
         timings.Section("market run pane");
         if (ImGui.BeginChild("RQMarketRun", new Vector2(runWidth, height), false))
+        {
+            runPane.CharacterFilter = characterFilter;
             runPane.Draw(runtime, session, all, workbench.SelectedListingRetainerId);
+        }
         ImGui.EndChild();
         if (dock <= 0) return;
 
@@ -956,64 +954,6 @@ internal sealed class ListingWorkspace
                 });
     }
 
-    /// <summary>Swaps the retainer list for the placement matrix; an item name filters it to that item.</summary>
-    private void OpenPlacement(string? itemName)
-    {
-        placementView = true;
-        placement.ClearSelection();
-        if (itemName is not null) workbench.ListingFilterState.SetExpression(itemName);
-    }
-
-    private void DrawPlacement(QuartermasterRuntimeSnapshot runtime, string search)
-    {
-        if (ImGui.SmallButton("Return to retainer list##RQPlacementReturn")) placementView = false;
-        registry.RegisterLastButton("quartermaster.listings.placement.return", "Return to retainer list", true,
-            () => placementView = false, "Ready");
-        if (session.Draft is null) return;
-        // The active plan's items; their homes are account-wide placement, shared by every plan.
-        var items = runPane.Items(runtime, session);
-        var owner = runtime.Owner;
-        var placements = PlacementCatalog.OwnerPlacements(runtime.State, owner);
-        var rows = items.Select(item =>
-        {
-            IReadOnlyList<PlacementHome> homes = PlacementCatalog.Find(placements, owner, item.ItemId, item.Quality)?.Homes ?? [];
-            var (routing, ranks, caps) = PlacementMatrixData.Homes(homes, owner);
-            return new PlacementMatrixRow<(uint, ItemQualityPolicy)>(
-                (item.ItemId, item.Quality),
-                $"{item.ItemId}-{item.Quality}",
-                $"{item.ItemName} {TransferPresentation.QualityLabel(item.Quality, anyLabel: "NQ")}",
-                MarketRunPresentation.Number(item.SpareUnits),
-                routing,
-                PlacementMatrixData.Holdings(runtime, item.ItemId, item.Quality))
-            {
-                Ranks = ranks,
-                Caps = caps,
-                NextRank = homes.Count + 1,
-                // Homed only on another character: it goes there, not nowhere.
-                Elsewhere = ranks.Count == 0 && homes.Count > 0 ? PlacementMatrixData.HomesSummary(runtime, homes, owner) : null,
-            };
-        }).ToArray();
-        var visible = rows.Where(row => string.IsNullOrWhiteSpace(search) ||
-            row.Label.Contains(search.Trim(), StringComparison.OrdinalIgnoreCase)).ToArray();
-        var columns = PlacementMatrixData.Columns(runtime, rows.Select(row => row.Routing));
-        placement.DrawHomes(rows, visible, columns, (operation, retainerId, cap, keys) =>
-        {
-            foreach (var key in keys)
-            {
-                var item = items.FirstOrDefault(i => i.ItemId == key.ItemId && i.Quality == key.Quality);
-                if (item is null) continue;
-                var existing = PlacementCatalog.Find(placements, owner, key.ItemId, key.Quality)?.Homes;
-                var holdings = PlacementMatrixData.Holdings(runtime, item.ItemId, item.Quality)
-                    .Select(entry => new PlacementHolding(owner, entry.Key, entry.Value));
-                var next = ReservePlacement.Operate(operation, existing ?? [], owner, retainerId, cap, holdings);
-                if (ReservePlacement.Same(existing, next)) continue;
-                // Placement saves at once and never dirties the Listing Plan draft.
-                session.SavePlacement(owner, item.ItemId, item.ItemName, item.Quality, next);
-            }
-            return true;
-        });
-    }
-
     /// <summary>One character's retainers in the table, in the table's sort order; <see cref="Unused"/> are tucked behind a toggle.</summary>
     private sealed record RetainerSection(OwnerScope Character, IReadOnlyList<ListingRetainerRow> All,
         IReadOnlyList<ListingRetainerRow> Used, IReadOnlyList<ListingRetainerRow> Unused);
@@ -1150,6 +1090,12 @@ internal sealed class ListingWorkspace
         if (refresh.CanCancel) { ImGui.SameLine(); if (ImGui.SmallButton("Cancel refresh##listings")) refresh.Cancel(); }
         if (!string.IsNullOrWhiteSpace(refresh.Status)) { ImGui.SameLine(); ImGui.TextDisabled(refresh.Status); }
     }
+
+    private DalamudRoom? RetainerRoom(ListingRetainerRow row) =>
+        tableRuntime is { } runtime && session.Draft is not null ? runPane.Room(runtime, session, row.RetainerId) : null;
+
+    private static string RoomText(DalamudRoom room, int free) =>
+        room.Over ? $"{free:N0} free · needs {room.Needs!.Value:N0}" : room.Changes ? $"{free:N0} → {room.After!.Value:N0}" : free.ToString("N0");
 
     private void DrawSlots(ListingRetainerRow row)
     {
