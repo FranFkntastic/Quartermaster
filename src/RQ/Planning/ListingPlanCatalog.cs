@@ -17,8 +17,8 @@ public sealed class ListingPlanDraft
     public List<ListingPlanAssignment> BaselineAssignments { get; set; } = [];
     public List<ListingReserveRule> Reserves { get; set; } = [];
     public List<ListingReserveRule> BaselineReserves { get; set; } = [];
-    public List<OwnerScope> SupplySources { get; set; } = [];
-    public List<OwnerScope> BaselineSupplySources { get; set; } = [];
+    public List<OwnerScope> ScopeCharacters { get; set; } = [];
+    public List<OwnerScope> BaselineScopeCharacters { get; set; } = [];
     /// <summary>The plan's default terracing (null is Flat); one plan-level value for dirty tracking and merges.</summary>
     public PriceTerraceSpec? DefaultTerrace { get; set; }
     public PriceTerraceSpec? BaselineDefaultTerrace { get; set; }
@@ -67,13 +67,13 @@ public static class ListingPlanCatalog
     public const int MaxNameLength = 64;
 
     /// <summary>
-    /// True when <paramref name="character"/> owns the plan, lists on it, or supplies it. A multi-character plan is
+    /// True when <paramref name="character"/> owns the plan, lists on it, or is in its scope. A multi-character plan is
     /// visible and editable from each of its characters; a single-character plan only from its owner.
     /// </summary>
     public static bool Participates(ListingPlan plan, OwnerScope character) =>
         plan.Owner.Matches(character) || SameCharacter(plan.Owner, character) ||
         plan.Assignments.Any(assignment => SameCharacter(assignment.EffectiveOwner(plan.Owner), character)) ||
-        plan.SupplySources.Any(source => SameCharacter(source, character));
+        plan.ScopeCharacters.Any(source => SameCharacter(source, character));
 
     /// <summary>Every Listing Plan the character participates in, by name (case-insensitive) then id.</summary>
     public static IReadOnlyList<ListingPlan> OwnerPlans(QuartermasterState state, OwnerScope owner) =>
@@ -183,7 +183,7 @@ public static class ListingPlanCatalog
             UpdatedAtUtc = nowUtc,
             Assignments = source.Assignments.Select(assignment => { var copy = Copy(assignment); copy.Id = Guid.NewGuid(); return copy; }).ToList(),
             Reserves = source.Reserves.Select(reserve => { var copy = Copy(reserve); copy.Id = Guid.NewGuid(); return copy; }).ToList(),
-            SupplySources = CopySupplySources(source.SupplySources),
+            ScopeCharacters = CopyScopeCharacters(source.ScopeCharacters),
             DefaultTerrace = PriceTerraceSpec.CopyOf(source.DefaultTerrace),
             ItemTerraces = CopyItemTerraces(source.ItemTerraces),
         };
@@ -280,8 +280,8 @@ public static class ListingPlanCatalog
                 BaselineAssignments = assignments.Select(Copy).ToList(),
                 Reserves = reserves,
                 BaselineReserves = reserves.Select(Copy).ToList(),
-                SupplySources = CopySupplySources(existing.SupplySources),
-                BaselineSupplySources = CopySupplySources(existing.SupplySources),
+                ScopeCharacters = CopyScopeCharacters(existing.ScopeCharacters),
+                BaselineScopeCharacters = CopyScopeCharacters(existing.ScopeCharacters),
                 DefaultTerrace = PriceTerraceSpec.CopyOf(existing.DefaultTerrace),
                 BaselineDefaultTerrace = PriceTerraceSpec.CopyOf(existing.DefaultTerrace),
                 ItemTerraces = CopyItemTerraces(existing.ItemTerraces),
@@ -351,7 +351,7 @@ public static class ListingPlanCatalog
             plan = new ListingPlan { Id = draft.PlanId, Owner = owner with { }, Name = draft.Name.Trim() };
             candidate = draft.Assignments.Select(Copy).ToArray();
             candidateReserves = draft.Reserves.Select(Copy).ToArray();
-            candidateSources = CopySupplySources(draft.SupplySources);
+            candidateSources = CopyScopeCharacters(draft.ScopeCharacters);
             candidateDefault = PriceTerraceSpec.CopyOf(draft.DefaultTerrace);
             candidateTerraces = CopyItemTerraces(draft.ItemTerraces);
         }
@@ -367,7 +367,7 @@ public static class ListingPlanCatalog
                 var conflicts = new List<ListingPlanValidationIssue>();
                 candidate = MergeAssignments(draft.BaselineAssignments, draft.Assignments, plan.Assignments, conflicts);
                 candidateReserves = MergeReserves(draft.BaselineReserves, draft.Reserves, plan.Reserves, conflicts);
-                candidateSources = MergeSupplySources(draft.BaselineSupplySources, draft.SupplySources, plan.SupplySources, plan.Id, conflicts);
+                candidateSources = MergeScopeCharacters(draft.BaselineScopeCharacters, draft.ScopeCharacters, plan.ScopeCharacters, plan.Id, conflicts);
                 candidateDefault = MergeValue(draft.BaselineDefaultTerrace, draft.DefaultTerrace, plan.DefaultTerrace, PriceTerraceSpec.Same,
                     PriceTerraceSpec.CopyOf, plan.Id, nameof(ListingPlan.DefaultTerrace), "Default terracing", conflicts);
                 candidateTerraces = MergeValue(draft.BaselineItemTerraces, draft.ItemTerraces, plan.ItemTerraces, ListingItemTerraceOverride.Same,
@@ -381,13 +381,13 @@ public static class ListingPlanCatalog
             {
                 candidate = draft.Assignments.Select(Copy).ToArray();
                 candidateReserves = draft.Reserves.Select(Copy).ToArray();
-                candidateSources = CopySupplySources(draft.SupplySources);
+                candidateSources = CopyScopeCharacters(draft.ScopeCharacters);
                 candidateDefault = PriceTerraceSpec.CopyOf(draft.DefaultTerrace);
                 candidateTerraces = CopyItemTerraces(draft.ItemTerraces);
             }
         }
 
-        var issues = validate(candidate, candidateReserves, plan.Owner).Concat(ValidateSupplySources(candidateSources, plan.Owner, plan.Id)).ToArray();
+        var issues = validate(candidate, candidateReserves, plan.Owner).Concat(ValidateScopeCharacters(candidateSources, plan.Owner, plan.Id)).ToArray();
         if (issues.Length != 0)
             throw new ListingPlanValidationException(issues,
                 didMerge ? candidate.Select(Copy).ToArray() : null,
@@ -397,7 +397,7 @@ public static class ListingPlanCatalog
                 didMerge ? plan.Reserves.Select(Copy).ToArray() : null);
         plan.Assignments = candidate.Select(Copy).ToList();
         plan.Reserves = candidateReserves.Select(Copy).ToList();
-        plan.SupplySources = candidateSources;
+        plan.ScopeCharacters = candidateSources;
         plan.DefaultTerrace = candidateDefault;
         plan.ItemTerraces = candidateTerraces;
         plan.UpdatedAtUtc = nowUtc;
@@ -797,9 +797,27 @@ public static class ListingPlanCatalog
         return characters.Count == 0 ? [plan.Owner] : characters;
     }
 
-    /// <summary>The plan owner, every character an assignment lists on, and every supply source.</summary>
+    /// <summary>The plan owner, every character an assignment lists on, and every other scope character.</summary>
     private static IEnumerable<OwnerScope> ListingPlanCharacters(ListingPlan plan) =>
-        plan.Assignments.Select(assignment => assignment.EffectiveOwner(plan.Owner)).Append(plan.Owner).Concat(plan.SupplySources);
+        plan.Assignments.Select(assignment => assignment.EffectiveOwner(plan.Owner)).Append(plan.Owner).Concat(plan.ScopeCharacters);
+
+    /// <summary>
+    /// The plan's scope, each character once: the owner first, then the characters its enabled assignments list on in
+    /// plan order (<see cref="ParticipatingCharacters"/>), then characters whose assignments are all disabled (the
+    /// Market tab shows them in scope, locked by their slots), then the other characters added to it
+    /// (<see cref="ListingPlan.ScopeCharacters"/>) in their order. Every scope character's stock counts toward the plan;
+    /// only <see cref="ParticipatingCharacters"/> run.
+    /// </summary>
+    public static IReadOnlyList<OwnerScope> Scope(ListingPlan plan)
+    {
+        var scope = new List<OwnerScope> { plan.Owner };
+        foreach (var character in ParticipatingCharacters(plan)
+                     .Concat(plan.Assignments.Select(assignment => assignment.EffectiveOwner(plan.Owner)))
+                     .Concat(plan.ScopeCharacters.Where(c => c is { HasStableIdentity: true })))
+            if (!scope.Any(known => SameCharacter(known, character)))
+                scope.Add(character);
+        return scope;
+    }
 
     /// <summary>True when any enabled assignment lists on a character other than the plan owner.</summary>
     public static bool IsMultiCharacter(ListingPlan plan) =>
@@ -831,8 +849,8 @@ public static class ListingPlanCatalog
         plan.Assignments.FirstOrDefault(assignment => assignment.RetainerId == retainerId)?.EffectiveOwner(plan.Owner);
 
     /// <summary>
-    /// The slice of <paramref name="plan"/> that lists on one retainer, with the same id, revision, name and supply
-    /// sources: its owner is the retainer's character exactly as <see cref="ForCharacter"/> names it (so a market run's
+    /// The slice of <paramref name="plan"/> that lists on one retainer, with the same id, revision, name and
+    /// scope: its owner is the retainer's character exactly as <see cref="ForCharacter"/> names it (so a market run's
     /// plan checks pass on that character), its assignments are that retainer's (enabled or not), and its reserves are
     /// the plan owner's reserves of the items that retainer lists (none on another character's retainer). A market run
     /// over the slice restocks and reprices that retainer alone; the plan itself is never changed.
@@ -852,13 +870,13 @@ public static class ListingPlanCatalog
             UpdatedAtUtc = plan.UpdatedAtUtc,
             Assignments = assignments,
             Reserves = isOwner ? plan.Reserves.Where(reserve => items.Contains((reserve.ItemId, reserve.Quality))).Select(Copy).ToList() : [],
-            SupplySources = CopySupplySources(plan.SupplySources),
+            ScopeCharacters = CopyScopeCharacters(plan.ScopeCharacters),
         };
     }
 
     /// <summary>
     /// The part of <paramref name="slice"/> that concerns <paramref name="items"/>, with the same id, revision, owner,
-    /// name and supply sources: those items' assignments (enabled or not) and reserves. A market run over it lists and
+    /// name and scope: those items' assignments (enabled or not) and reserves. A market run over it lists and
     /// reprices those items alone; <paramref name="slice"/> itself is never changed.
     /// </summary>
     public static ListingPlan ForItems(ListingPlan slice, IReadOnlySet<uint> items) => new()
@@ -870,7 +888,7 @@ public static class ListingPlanCatalog
         UpdatedAtUtc = slice.UpdatedAtUtc,
         Assignments = slice.Assignments.Where(assignment => items.Contains(assignment.ItemId)).Select(Copy).ToList(),
         Reserves = slice.Reserves.Where(reserve => items.Contains(reserve.ItemId)).Select(Copy).ToList(),
-        SupplySources = CopySupplySources(slice.SupplySources),
+        ScopeCharacters = CopyScopeCharacters(slice.ScopeCharacters),
     };
 
     /// <summary>
@@ -895,16 +913,16 @@ public static class ListingPlanCatalog
     public static int SetItemPrice(ListingPlanDraft draft, uint itemId, ItemQualityPolicy quality, int unitPrice) =>
         SetItemPrice(draft.Assignments, itemId, quality, unitPrice);
 
-    /// <summary>Why the plan's supply sources are unusable: each must be an identified character, listed once.</summary>
-    public static IReadOnlyList<ListingPlanValidationIssue> ValidateSupplySources(IReadOnlyList<OwnerScope> sources, OwnerScope planOwner, Guid planId)
+    /// <summary>Why the plan's scope is unusable: each added character must be identified, and added once.</summary>
+    public static IReadOnlyList<ListingPlanValidationIssue> ValidateScopeCharacters(IReadOnlyList<OwnerScope> sources, OwnerScope planOwner, Guid planId)
     {
         var issues = new List<ListingPlanValidationIssue>();
         if (sources.Any(source => source is not { HasStableIdentity: true }))
-            issues.Add(new(planId, nameof(ListingPlan.SupplySources), "Every supply source must name a character by content id and home world."));
+            issues.Add(new(planId, nameof(ListingPlan.ScopeCharacters), "Every character in the plan must be named by content id and home world."));
         for (var index = 1; index < sources.Count; index++)
             if (sources.Take(index).Any(earlier => SameCharacter(earlier, sources[index])))
             {
-                issues.Add(new(planId, nameof(ListingPlan.SupplySources), $"{sources[index].CharacterName} is listed as a supply source more than once."));
+                issues.Add(new(planId, nameof(ListingPlan.ScopeCharacters), $"{sources[index].CharacterName} is in the plan more than once."));
                 break;
             }
         return issues;
@@ -968,24 +986,24 @@ public static class ListingPlanCatalog
         assignments.Where(a => a.ItemId == itemId && a.Quality == quality && a.Enabled && a.ListingCount > 0 && a.UnitPrice > 0)
             .Select(a => a.UnitPrice).DefaultIfEmpty(0).Min();
 
-    private static List<OwnerScope> CopySupplySources(IEnumerable<OwnerScope>? sources) =>
+    private static List<OwnerScope> CopyScopeCharacters(IEnumerable<OwnerScope>? sources) =>
         (sources ?? []).Select(source => source with { }).ToList();
 
-    private static bool SameSupplySources(IReadOnlyList<OwnerScope> left, IReadOnlyList<OwnerScope> right) =>
+    private static bool SameScopeCharacters(IReadOnlyList<OwnerScope> left, IReadOnlyList<OwnerScope> right) =>
         left.Count == right.Count && left.Zip(right).All(pair => pair.First == pair.Second);
 
-    /// <summary>The supply source list merges as one value: the side that changed it wins, both changing it differently conflicts.</summary>
-    private static List<OwnerScope> MergeSupplySources(
+    /// <summary>The scope merges as one value: the side that changed it wins, both changing it differently conflicts.</summary>
+    private static List<OwnerScope> MergeScopeCharacters(
         IReadOnlyList<OwnerScope> baseline,
         IReadOnlyList<OwnerScope> draft,
         IReadOnlyList<OwnerScope> current,
         Guid planId,
         List<ListingPlanValidationIssue> conflicts)
     {
-        if (SameSupplySources(draft, baseline))
-            return CopySupplySources(current);
-        if (!SameSupplySources(current, baseline) && !SameSupplySources(draft, current))
-            conflicts.Add(new(planId, nameof(ListingPlan.SupplySources), "Supply sources changed in both revisions."));
-        return CopySupplySources(draft);
+        if (SameScopeCharacters(draft, baseline))
+            return CopyScopeCharacters(current);
+        if (!SameScopeCharacters(current, baseline) && !SameScopeCharacters(draft, current))
+            conflicts.Add(new(planId, nameof(ListingPlan.ScopeCharacters), "The plan's characters changed in both revisions."));
+        return CopyScopeCharacters(draft);
     }
 }

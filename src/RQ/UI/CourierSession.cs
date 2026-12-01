@@ -620,7 +620,7 @@ public sealed class CourierSession
         try
         {
             return RQ.Operations.MultiCharacterSupplyCourier.Build(listingPlan, transfers, Locations(runtime), carrier, settings,
-                metadata, WorldRegion, runtime.Owner);
+                metadata, WorldRegion, runtime.Owner, runtime.State.Placements, runtime.Retainers);
         }
         catch (Exception exception)
         {

@@ -21,19 +21,19 @@ internal static class MarketRunPresentation
         Id = draft.PlanId, Revision = draft.SourceRevision, Owner = draft.Owner, Name = draft.Name,
         Assignments = draft.Assignments.Select(ListingPlanCatalog.Copy).ToList(),
         Reserves = draft.Reserves.Select(ListingPlanCatalog.Copy).ToList(),
-        SupplySources = draft.SupplySources.Select(source => source with { }).ToList(),
+        ScopeCharacters = draft.ScopeCharacters.Select(source => source with { }).ToList(),
     };
 
     /// <summary>
-    /// The logged-in character's live projection, and every other participant's or supply source's last observed one
-    /// (cached by the courier session per planning revision; nothing here reads storage).
+    /// The logged-in character's live projection, and every other scope character's last observed one (cached by the
+    /// courier session per planning revision; nothing here reads storage).
     /// </summary>
     internal static IReadOnlyDictionary<ulong, BrowserProjection> Projections(QuartermasterRuntimeSnapshot runtime, CourierSession? courier, ListingPlan plan)
     {
         var projections = new Dictionary<ulong, BrowserProjection>();
         if (runtime.Owner.LocalContentId is { } here) projections[here] = runtime.Browser;
         if (courier is null) return projections;
-        foreach (var character in ListingPlanCatalog.ParticipatingCharacters(plan).Append(plan.Owner).Concat(plan.SupplySources))
+        foreach (var character in ListingPlanCatalog.Scope(plan))
             if (character.LocalContentId is { } id && !projections.ContainsKey(id) && courier.Stock(runtime, character) is { } projection)
                 projections[id] = projection;
         return projections;
@@ -41,10 +41,12 @@ internal static class MarketRunPresentation
 
     /// <summary>
     /// One evaluation over every character of a multi-character plan, after the supply leg lands: every character's
-    /// retainers, and each item totalled across them, from <paramref name="post"/> so listings, reserves and craft all
-    /// reflect the courier transfers (a unit moved is counted once, at its destination). The logged-in character's stow
-    /// and move figures come from <paramref name="owner"/>. Items an unobserved character lists add that character's
-    /// planned units and leave their listed and stock figures unknown.
+    /// retainers, and each item totalled across them, from <paramref name="post"/> so listings reflect the courier
+    /// transfers (a unit moved is counted once, at its destination). Reserve and craft are plan-wide
+    /// (<see cref="MultiCharacterMarketRunPlan.ScopeItems"/>): what the whole scope still holds after the run, and the one
+    /// shortfall of listings and reserve together. The logged-in character's stow and move figures come from
+    /// <paramref name="owner"/>. Items an unobserved character lists add that character's planned units and leave their
+    /// listed and stock figures unknown.
     /// </summary>
     internal static MarketRunEvaluation Combine(ListingPlan plan, MultiCharacterMarketRunPlan multi, MultiCharacterPostSupply post,
         MarketRunEvaluation owner, OwnerScope? local = null)
@@ -61,34 +63,36 @@ internal static class MarketRunPresentation
                 var prior = unobserved.GetValueOrDefault(key);
                 unobserved[key] = (prior.Units + a.DesiredUnits, prior.Reason ?? $"{character.CharacterName} has not been observed on this client.");
             }
-        // Post-supply runs already move craft need: a destination's filled listings drop theirs, and a source's reserve
-        // drawn down by the courier raises its own, so only units from beyond a reserve lower the total.
-        var ownItems = owner.Items.ToDictionary(i => (i.ItemId, i.Quality));
+        const string NotPlanned = "This item is not in the plan's scope.";
+        FieldEvidence<int> Held(MultiCharacterScopeItem? scope) => scope?.HeldAfterRun ?? Evidence.Unknown<int>(NotPlanned);
+        FieldEvidence<int> Craft(MultiCharacterScopeItem? scope) => scope?.CraftUnits ?? Evidence.Unknown<int>(NotPlanned);
         var items = runs.SelectMany(run => run.Items).GroupBy(i => (i.ItemId, i.Quality)).Select(g =>
         {
             var first = g.First();
-            var own = ownItems.GetValueOrDefault(g.Key);
             var missing = unobserved.TryGetValue(g.Key, out var gap) ? gap.Reason : null;
-            var netCraft = MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.CraftUnits));
+            var scope = multi.ScopeItem(g.Key.ItemId, g.Key.Quality);
             return new MarketRunItem(first.ItemId, first.ItemName, first.Quality, g.Sum(i => i.PlannedUnits) + gap.Units,
                 MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.ListedUnits), missing),
                 MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.SpareUnits), missing),
                 MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.RefillUnits), missing),
                 MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.UnfilledUnits), missing),
-                own?.Reserve, own?.ReserveUnits ?? 0,
-                MultiCharacterListingPlanEvaluator.Total(g.Select(i => i.ReserveAfterRun), missing),
-                netCraft);
+                scope?.Reserve, scope?.ReserveUnits ?? 0, Held(scope), Craft(scope));
         }).ToList();
-        // An item only an unobserved character lists still has its row: planned units, nothing known about it yet.
-        foreach (var (key, (units, reason)) in unobserved.Where(entry => items.All(i => (i.ItemId, i.Quality) != entry.Key)).Select(entry => (entry.Key, (entry.Value.Units, entry.Value.Reason!))))
+        // An item no observed character runs still has its row: planned units, its plan-wide figures, nothing else known yet.
+        foreach (var scope in multi.ScopeItems.Where(s => items.All(i => (i.ItemId, i.Quality) != (s.ItemId, s.Quality))))
         {
-            var name = plan.Assignments.First(a => (a.ItemId, a.Quality) == key).ItemName;
-            items.Add(new MarketRunItem(key.Item1, name, key.Item2, units, Evidence.Unknown<int>(reason), Evidence.Unknown<int>(reason),
-                Evidence.Unknown<int>(reason), Evidence.Unknown<int>(reason), null, 0, Evidence.Unknown<int>(reason), Evidence.Known(0)));
+            var key = (scope.ItemId, scope.Quality);
+            var (units, reason) = unobserved.GetValueOrDefault(key);
+            reason ??= scope.HeldAfterRun.UnknownReason ?? "Not observed on this client.";
+            var name = plan.Assignments.Where(a => (a.ItemId, a.Quality) == key).Select(a => a.ItemName)
+                .Concat(plan.Reserves.Where(r => (r.ItemId, r.Quality) == key).Select(r => r.ItemName))
+                .FirstOrDefault(n => !string.IsNullOrWhiteSpace(n)) ?? $"Item {scope.ItemId}";
+            items.Add(new MarketRunItem(scope.ItemId, name, scope.Quality, units, Evidence.Unknown<int>(reason), Evidence.Unknown<int>(reason),
+                Evidence.Unknown<int>(reason), Evidence.Unknown<int>(reason), scope.Reserve, scope.ReserveUnits, scope.HeldAfterRun, scope.CraftUnits));
         }
-        var craft = runs.SelectMany(run => run.CraftQueue).GroupBy(l => (l.ItemId, l.Quality))
-            .Select(g => g.First() with { Quantity = g.Sum(l => l.Quantity) })
-            .Where(l => l.Quantity > 0)
+        var craft = items.Where(i => i.CraftUnits is { IsKnown: true, Value: > 0 })
+            .Select(i => new MarketRunCraftLine(i.ItemId, i.ItemName, i.Quality, i.CraftUnits.Value))
+            .OrderBy(l => l.ItemName, StringComparer.OrdinalIgnoreCase).ThenBy(l => l.Quality)
             .ToArray();
         return new MarketRunEvaluation(plan.Id, plan.Revision, runs.SelectMany(run => run.Retainers).ToArray(),
             items.OrderBy(i => i.ItemName, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.Quality).ToArray(), craft)

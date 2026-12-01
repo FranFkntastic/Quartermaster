@@ -264,12 +264,15 @@ public sealed class ListingPlan : IJsonOnDeserialized
     public List<ListingPlanAssignment> Assignments { get; set; } = [];
     public List<ListingReserveRule> Reserves { get; set; } = [];
     /// <summary>
-    /// Other characters of the service account whose spare stock of this plan's items may be couriered to a short
-    /// participating character before its listing pass, in preference order. Plans written before multi-character
-    /// listing load with none.
+    /// The plan's scope beyond its owner: the other characters added to the plan, in preference order. Every scope
+    /// character's whole stock counts toward the plan (its listings first, then the plan-wide reserves), and its retainers
+    /// can take slots. A character with slots is in scope whether or not it is listed here. Stored under the field's
+    /// original name, so plans saved when these were supply-only sources load as scope members. Plans written before
+    /// multi-character listing load with none.
     /// </summary>
+    [JsonPropertyName("supplySources")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public List<OwnerScope> SupplySources { get; set; } = [];
+    public List<OwnerScope> ScopeCharacters { get; set; } = [];
     /// <summary>
     /// The plan's default price terracing, inherited by every item without an override. Authoring policy only: prices
     /// are materialized into <see cref="Assignments"/> when the user sets a Floor or applies it. Null is Flat.

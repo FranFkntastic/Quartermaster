@@ -93,11 +93,11 @@ public sealed class MultiCharacterMarketRunStore(string path)
 }
 
 /// <summary>
-/// Runs one Listing Plan across every character it lists on (D4): first a courier supply leg moving surplus plan stock
-/// to short characters (<see cref="CourierConductor"/> through <see cref="CourierSession"/>), then the ordinary
+/// Runs one Listing Plan across every character it lists on (D4): first a courier supply leg moving plan stock from
+/// elsewhere in the plan's scope to short listings (<see cref="CourierConductor"/> through <see cref="CourierSession"/>), then the ordinary
 /// <see cref="MarketRunExecutor"/> once per character on that character's slice of the plan, evaluated afresh against
 /// its live stock after logging in on it, then a return to the starting character. A plan that lists on one character
-/// and names no supply source goes straight to <see cref="MarketRunExecutor"/>, unchanged.
+/// and has no other character in scope goes straight to <see cref="MarketRunExecutor"/>, unchanged.
 /// <para>
 /// Characters are switched with the courier's own <see cref="ICharacterSwitchPort"/>. Stop forwards to whichever phase
 /// is running; Clear only ever waits on a courier run that is still running, because unsettled courier custody stays
@@ -159,9 +159,9 @@ public sealed class MultiCharacterMarketRunExecutor
     public bool CanClear => !disposed && !IsRunning && Result is not null && !courier.IsActive &&
                             !(Result.CourierRun is not null && courier.IsUnresolved);
 
-    /// <summary>Whether a plan needs the multi-character path: it lists on another character or names a supply source.</summary>
+    /// <summary>Whether a plan needs the multi-character path: it lists on another character or has another character in scope.</summary>
     public static bool RequiresOrchestration(ListingPlan plan) =>
-        ListingPlanCatalog.IsMultiCharacter(plan) || plan.SupplySources.Count != 0;
+        ListingPlanCatalog.IsMultiCharacter(plan) || plan.ScopeCharacters.Count != 0;
 
     public void Restore(MultiCharacterMarketRunRecord? record) => Result = record;
 
@@ -250,7 +250,7 @@ public sealed class MultiCharacterMarketRunExecutor
     internal IReadOnlyList<MultiCharacterSupplyTransfer> CharacterSupply(ListingPlan plan, OwnerScope character, QuartermasterRuntimeSnapshot snapshot) =>
         !RequiresOrchestration(plan)
             ? []
-            : MultiCharacterMarketRunPlanner.Evaluate(plan, Projections(snapshot, plan)).SupplyTransfers
+            : MultiCharacterMarketRunPlanner.Evaluate(plan, Projections(snapshot, plan), snapshot.State.Placements).SupplyTransfers
                 .Where(t => ListingPlanCatalog.SameCharacter(t.Destination, character)).ToArray();
 
     /// <summary>
@@ -273,7 +273,7 @@ public sealed class MultiCharacterMarketRunExecutor
         var projections = Projections(snapshot, plan);
         if (projections.GetValueOrDefault(character.LocalContentId ?? 0) is not { } projection)
             return [];
-        var planned = MultiCharacterMarketRunPlanner.Evaluate(plan, projections);
+        var planned = MultiCharacterMarketRunPlanner.Evaluate(plan, projections, snapshot.State.Placements);
         var retainerRun = MarketRunPlanner.Evaluate(ListingPlanCatalog.ForRetainer(ListingPlanCatalog.ForCharacter(plan, character), retainerId), projection);
         var transfers = new List<MultiCharacterSupplyTransfer>();
         foreach (var group in planned.SupplyTransfers.Where(t => ListingPlanCatalog.SameCharacter(t.Destination, character))
@@ -286,7 +286,7 @@ public sealed class MultiCharacterMarketRunExecutor
                 var quantity = Math.Min(need, transfer.Quantity);
                 need -= quantity;
                 // Capped at the retainer's own listing need: every unit of it is listed on arrival.
-                transfers.Add(transfer with { Quantity = quantity, AboveReserveQuantity = Math.Min(quantity, transfer.AboveReserveQuantity), ListQuantity = quantity });
+                transfers.Add(transfer with { Quantity = quantity, ListQuantity = quantity });
             }
         }
         return transfers;
@@ -365,7 +365,7 @@ public sealed class MultiCharacterMarketRunExecutor
             }
             else
             {
-                var planned = MultiCharacterMarketRunPlanner.Evaluate(plan, Projections(snapshot, plan));
+                var planned = MultiCharacterMarketRunPlanner.Evaluate(plan, Projections(snapshot, plan), snapshot.State.Placements);
                 // Current character first (no relog), then the plan's order.
                 var characters = planned.PerCharacterRuns.Select(run => run.Character).Concat(planned.UnobservedCharacters)
                     .OrderBy(character => ListingPlanCatalog.SameCharacter(character, start) ? 0 : 1).ToArray();
@@ -373,8 +373,10 @@ public sealed class MultiCharacterMarketRunExecutor
                 record.Characters = [.. characters.Select(character => new CharacterMarketRunOutcome { Character = character with { }, CharacterName = character.CharacterName })];
                 foreach (var unobserved in planned.UnobservedCharacters)
                     Add(record, $"{unobserved.CharacterName} has not been observed on this client: it supplies nothing and is evaluated once logged in.");
+                foreach (var unobserved in planned.UnobservedScope)
+                    Add(record, $"{unobserved.CharacterName} has not been observed on this client: its stock supplies nothing and counts toward no reserve until it is observed.");
                 if (transfers.Count == 0 && planned.Needs.Any(need => need.UncoveredUnits is { IsKnown: true, Value: > 0 }))
-                    record.SupplyDetail = "No spare stock available on other characters.";
+                    record.SupplyDetail = "No spare stock elsewhere in the plan's scope.";
             }
             Persist(record);
             // AutoRetainer stays out between phases too: a login must not hand it the character before its run starts.
@@ -772,12 +774,12 @@ public sealed class MultiCharacterMarketRunExecutor
 
     // ---- Helpers ----------------------------------------------------------------------------------
 
-    /// <summary>The logged-in character's live projection, and every other participant's or supply source's last observed one.</summary>
+    /// <summary>The logged-in character's live projection, and every other scope character's last observed one.</summary>
     private Dictionary<ulong, BrowserProjection> Projections(QuartermasterRuntimeSnapshot snapshot, ListingPlan plan)
     {
         var projections = new Dictionary<ulong, BrowserProjection>();
         if (snapshot.Owner.LocalContentId is { } here) projections[here] = snapshot.Browser;
-        foreach (var character in ListingPlanCatalog.ParticipatingCharacters(plan).Append(plan.Owner).Concat(plan.SupplySources))
+        foreach (var character in ListingPlanCatalog.Scope(plan))
             if (character.LocalContentId is { } id && !projections.ContainsKey(id) && courier.Stock(snapshot, character) is { } projection)
                 projections[id] = projection;
         return projections;
@@ -887,13 +889,16 @@ internal static class MultiCharacterSupplyCourier
                 Move(transfer.Destination, transfer.Quantity);
                 Move(transfer.Source, -transfer.Quantity);
             }
-            // What each source container gives: bags first, then retainers, until the character's net units are covered.
+            // What each source container gives: bags first, then retainers that are not the item's homes, then its homes, so
+            // homed reserve stays put, until the character's net units are covered.
+            var homeRetainers = (PlacementCatalog.Find(placements ?? [], plan.Owner, item, quality)?.Homes ?? [])
+                .Select(home => home.RetainerId).ToHashSet();
             var givers = new List<Giver>();
             foreach (var (who, units) in net.Where(entry => entry.Units < 0))
             {
                 var give = -units;
                 var held = locations.Where(at => at.Character.Matches(who))
-                    .OrderBy(at => at.Retainer.HasValue)
+                    .OrderBy(at => at.Retainer is null ? 0 : homeRetainers.Contains(at.Retainer.Value) ? 2 : 1)
                     .Select(at => (At: at, Units: Count(at, item, quality)))
                     .Where(entry => entry.Units > 0);
                 foreach (var (at, has) in held)
