@@ -16,7 +16,12 @@ public enum CourierPhase
     // After the last deposit, a destination met off its home world (at the cross-region bridge) returns home.
     ReturnDestinationHome,
     // A trip whose source is the carrier itself: the carrier's own units enter the run's custody in place of a pickup leg.
-    Claim
+    Claim,
+    // A delivered hand-in batch the plan marks list-on-arrival (CourierPlan.ListsOnArrival) goes onto the market board
+    // before the next hand-in. Never planned ahead: the conductor inserts it behind the Deposit that credited the batch,
+    // so journals written before it never hold one and resume exactly as before. Moves no custody; re-running it lists
+    // nothing twice (the listing pass is level-triggered against the Listing Plan).
+    List
 }
 /// <param name="Dropoff">Which of the trip's drop-offs (<see cref="CourierTrip.AllDeliveries"/>) a destination step serves:
 /// always 0 for a trip with one destination, and omitted from the journal then.</param>
@@ -215,6 +220,21 @@ public sealed class CourierConductor
         if (r.State == "Running") { r.State = "Interrupted"; store.Save(r); }
         // Built off the calling (framework) thread; only a first load after an upgrade has closed journals to read.
         history = Task.Run(LoadHistory);
+    }
+    /// <summary>
+    /// Lists list-on-arrival batches (<see cref="CourierPhase.List"/>). Set once at composition; a plan that marks
+    /// such deliveries fails its first List step as ListOnArrivalUnavailable without it, before the next hand-in.
+    /// </summary>
+    internal ICourierListingPort? Listing { get; set; }
+    /// <summary>
+    /// The schedule with a List step behind the Deposit that just credited <paramref name="deposited"/>, for the units
+    /// of it the plan lists on arrival; unchanged when there are none. <paramref name="at"/> is where the next step
+    /// sits (the cursor once the Deposit is done).
+    /// </summary>
+    private static ImmutableArray<CourierStep> ListAfterDeposit(CourierJournal r, CourierStep deposited, IEnumerable<Shipment> credited, int at)
+    {
+        ImmutableArray<Shipment> listed = [.. credited.Where(r.Plan.ListsOnArrival)];
+        return listed.IsEmpty ? r.Schedule : r.Schedule.Insert(at, new(CourierPhase.List, deposited.Trip, listed, deposited.Dropoff));
     }
     private const string RequestIndexName = "courier-requests.json";
     private readonly CourierStore<CourierRequestIndex> requests;
@@ -423,7 +443,7 @@ public sealed class CourierConductor
         return null;
     }
     /// <summary>Whether a phase runs inside a trip (before the closing returns), with the owner at a bell.</summary>
-    private static bool InTrip(CourierPhase phase) => phase < CourierPhase.ReturnOwner || phase is CourierPhase.Consolidate or CourierPhase.Claim;
+    private static bool InTrip(CourierPhase phase) => phase < CourierPhase.ReturnOwner || phase is CourierPhase.Consolidate or CourierPhase.Claim or CourierPhase.List;
     public CourierSnapshot Snapshot()=>Project(store.Load());
     private CourierSnapshot Project(CourierJournal r)
     {
@@ -923,11 +943,15 @@ public sealed class CourierConductor
                         r.Pending = null; r.Cursor = r.Schedule.Length; finishLanded = true; store.Save(r);
                     }
                 }
+                // A pending listing pass resumes like travel: it moved no custody (still checked against the carrier's
+                // ledger below) and lists nothing twice, so the step simply runs again against the board as it is now.
                 var travel=r.Pending?.Action.Phase is CourierPhase.EnsureSource or CourierPhase.SwitchToDestination or CourierPhase.ReturnOwner
-                    or CourierPhase.ReturnCarrier or CourierPhase.CarrierToSource or CourierPhase.CarrierToDestination or CourierPhase.ReturnDestinationHome;
+                    or CourierPhase.ReturnCarrier or CourierPhase.CarrierToSource or CourierPhase.CarrierToDestination or CourierPhase.ReturnDestinationHome
+                    or CourierPhase.List;
                 // An unstarted claim moves nothing and re-checks the carrier's fresh bags itself; a released claim resumes
-                // here as its hand-in would have.
-                var unstartedTrade=r.Pending==null && r.Schedule.Skip(r.Cursor).FirstOrDefault()?.Phase is CourierPhase.HandIn or CourierPhase.HandOut or CourierPhase.Claim;
+                // here as its hand-in would have. An unstarted listing pass reads the fresh bags itself too.
+                var unstartedTrade=r.Pending==null && r.Schedule.Skip(r.Cursor).FirstOrDefault()?.Phase is CourierPhase.HandIn or CourierPhase.HandOut or CourierPhase.Claim
+                    or CourierPhase.List;
                 // A pending claim wrote at most the carrier's ledger, never its bags: the loop re-sends it under its
                 // id and the carrier answers with its recorded receipt or runs it once. Its ledger may hold the claim.
                 var claiming=r.Pending is {Action.Phase:CourierPhase.Claim} claim ? claim : null;
@@ -965,7 +989,7 @@ public sealed class CourierConductor
                 // visit-planned trip, the visit the step serves.
                 var at = StopOf(t, s);
                 bool ownerOnly = s.Phase is CourierPhase.EnsureSource or CourierPhase.Retrieve or CourierPhase.Deposit
-                    or CourierPhase.Consolidate or CourierPhase.ReturnOwner or CourierPhase.ReturnDestinationHome;
+                    or CourierPhase.Consolidate or CourierPhase.ReturnOwner or CourierPhase.ReturnDestinationHome or CourierPhase.List;
                 // CarrierToSource and ReturnCarrier settle the move themselves; any other carrier step needs it settled first.
                 // A visit's rendezvous settles it too, to see where the carrier went.
                 if (r.CarrierMove != null && !ownerOnly && s.Phase is not (CourierPhase.CarrierToSource or CourierPhase.ReturnCarrier) &&
@@ -1064,7 +1088,16 @@ public sealed class CourierConductor
                     // owner's partial stacks of the same item).
                     var count = 0;
                     while (count < ordered.Length && CourierPlanner.SlotsAdded(owner.Stock, ordered.Take(count + 1)) <= owner.FreeSlots) count++;
-                    if (count == 0) throw new CourierFault(CourierOutcome.Failed, "DestinationBagsFull", "Cannot accept the next custody stack.");
+                    if (count == 0)
+                    {
+                        // Listed on arrival: the bags were meant to empty onto the board between batches, so name who
+                        // is full, what is still to come and where it is.
+                        var waiting = s.Batch.Where(r.Plan.ListsOnArrival).ToArray();
+                        throw new CourierFault(CourierOutcome.Failed, "DestinationBagsFull", waiting.Length == 0
+                            ? "Cannot accept the next custody stack."
+                            : $"{owner.Character.CharacterName}'s bags have {owner.FreeSlots} free slot(s) after listing; " +
+                              $"{waiting.Sum(x => (long)x.Units):N0} {waiting[0].Name} still to list stay with {carrier.Character.CharacterName}.");
+                    }
                     if (count < ordered.Length)
                     {
                         // Hand in what fits, stow it in one bell session, then hand in the rest.
@@ -1098,7 +1131,7 @@ public sealed class CourierConductor
                 // Every step of a visit runs as the visit's character.
                 if (s.Phase is CourierPhase.Retrieve or CourierPhase.CarrierToSource or CourierPhase.HandOut &&
                     !CourierPlanner.Exact(owner.Character, t.Visited ? at.Destination : t.Source) ||
-                    s.Phase is CourierPhase.Deposit or CourierPhase.CarrierToDestination or CourierPhase.HandIn or CourierPhase.Consolidate &&
+                    s.Phase is CourierPhase.Deposit or CourierPhase.CarrierToDestination or CourierPhase.HandIn or CourierPhase.Consolidate or CourierPhase.List &&
                     !CourierPlanner.Exact(owner.Character, at.Destination)) throw Fault("OwnerIdentityMismatch", owner.Character.CharacterName);
                 if (stop) throw new CourierFault(CourierOutcome.Cancelled,"StopRequested","Stopped before dispatch.");
                 // Placement needs no retainer baseline: a resume settles it from the journal and the bags.
@@ -1259,6 +1292,17 @@ public sealed class CourierConductor
                     case CourierPhase.Consolidate:
                         await ConsolidateAsync(r, intent, at.Destination, owner.Character, lease!);
                         break;
+                    case CourierPhase.List:
+                        // The batch is in the destination's bags and credited; the carrier waits at this bell with the
+                        // rest (the owner still advertises the run, so the carrier's owner-silence pause never trips).
+                        // The pass runs under this run's lease and stops with it. A pass that ends any other way than
+                        // clean (a market-board lockout included) fails the run here, before the next hand-in.
+                        if (Listing is not { } listing)
+                            throw new CourierFault(CourierOutcome.Failed, "ListOnArrivalUnavailable",
+                                $"{owner.Character.CharacterName} cannot list {s.Batch.Sum(x => (long)x.Units):N0} {s.Batch[0].Name} on arrival: no listing pass is available.");
+                        await calls.Call("ListOnArrival", Math.Clamp(300 + s.Batch.Length * 20, 900, 5400), d => listing.ListAsync(
+                            r.Plan, owner, s.Batch, lease!, () => !stop && !unloaded && automation.Owns(lease), d));
+                        break;
                     case CourierPhase.ReturnCarrier when carrierless:
                         break;
                     case CourierPhase.ReturnOwner:
@@ -1330,7 +1374,11 @@ public sealed class CourierConductor
                 }
                 if(s.Phase==CourierPhase.Deposit)
                     foreach(var shipped in s.Batch)r.Delivered[shipped.Line]=checked(r.Delivered.GetValueOrDefault(shipped.Line)+shipped.Units);
-                r.Pending = null; r.Cursor++; store.Save(r);
+                r.Pending = null; r.Cursor++;
+                // Delivered units the plan lists on arrival go onto the board next, before the visit's next hand-in:
+                // journaled with the deposit that credited them, so a restart can neither skip nor repeat the step.
+                if(s.Phase==CourierPhase.Deposit)steps = r.Schedule = ListAfterDeposit(r, s, s.Batch, r.Cursor);
+                store.Save(r);
                 // The trip's last hand-in frees the carrier (a bag-slot split leaves custody for the next one, and so does
                 // every drop-off of a trip with several but its last, whose next destination step moves the carrier on): it
                 // sets out for the next trip's pickup, or home, while the owner deposits, consolidates and returns.
@@ -1391,7 +1439,10 @@ public sealed class CourierConductor
                 (failedStep.Action.Phase is CourierPhase.EnsureSource or CourierPhase.SwitchToDestination
                     or CourierPhase.CarrierToSource or CourierPhase.CarrierToDestination or CourierPhase.ReturnOwner
                     or CourierPhase.ReturnCarrier or CourierPhase.ReturnDestinationHome ||
-                 failedStep.Action.Phase is CourierPhase.Retrieve or CourierPhase.Deposit && PlacementUnmoved(failedStep));
+                 failedStep.Action.Phase is CourierPhase.Retrieve or CourierPhase.Deposit && PlacementUnmoved(failedStep))
+                // A listing pass moves no custody and keeps its own record of every listing it made: however it ended,
+                // the courier's books are verified and the step resumes as it stands.
+                || r.Pending is { Action.Phase: CourierPhase.List };
             string Settled() => r.Pending != null && !settledPending ? "Indeterminate" :
                 e is CourierFault { Outcome: CourierOutcome.Cancelled } ? "Interrupted" : "Failed";
             r.State = refusedRun && r.Pending == null && r.Custody.IsEmpty ? "Refused" : Settled();
@@ -1553,6 +1604,9 @@ public sealed class CourierConductor
             r.Delivered[s.Line]=checked(r.Delivered.GetValueOrDefault(s.Line)+s.Units);
         if(rest.Count==0)r.Cursor++;
         else r.Schedule=r.Schedule.SetItem(r.Cursor,move.Action with {Batch=[..rest]});
+        // The bag-bound units just credited are listed on arrival behind this deposit (behind its remainder, if any),
+        // exactly as when the deposit ends in the run loop.
+        if(deposit)r.Schedule=ListAfterDeposit(r,move.Action,batch.Where(s=>!Moves(s)),rest.Count==0?r.Cursor:r.Cursor+1);
     }
     /// <summary>
     /// The Deposit steps right after the hand-in at <paramref name="cursor"/> that together stow exactly

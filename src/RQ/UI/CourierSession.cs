@@ -772,6 +772,10 @@ public sealed class CourierSession
         "OutsideClientRoster" => "Not on this account",
         "RegionUnreachable" => "Other region",
         "PlanningFailed" => "Courier plan failed",
+        "HomeMissing" => "No storage home",
+        "HomeAtCap" => "Home at its cap",
+        "HomeFull" => "Home full",
+        "HomeUnobserved" => "Home not observed",
         _ => Words(code),
     };
 
@@ -809,6 +813,11 @@ public sealed class CourierSession
             "BagSlotLimit" when Same(source, destination) => $"No free bag slot on {source}",
             "BagSlotLimit" => $"No free bag slot on {source}, {destination} or {carrier}",
             "PlanningFailed" => $"Courier plan failed for {refusal.Name}",
+            // Reserve units a supply leg leaves behind (CourierPlan.Unplaced): how many stayed, where, and which home's limit.
+            "HomeMissing" => $"{Units(refusal)}{refusal.Name} {Stay(refusal)} with {source}: no storage home set for it",
+            "HomeAtCap" => $"{Units(refusal)}{refusal.Name} {Stay(refusal)} with {source}: {Container(runtime, refusal.Destination, refusal.To, "its storage home")} is at its cap",
+            "HomeFull" => $"{Units(refusal)}{refusal.Name} {Stay(refusal)} with {source}: no room in {Container(runtime, refusal.Destination, refusal.To, "its storage home")}",
+            "HomeUnobserved" => $"{Units(refusal)}{refusal.Name} {Stay(refusal)} with {source}: {Container(runtime, refusal.Destination, refusal.To, "its storage home")} not observed",
             _ => $"{refusal.Name}: {RefusalLabel(refusal.Code)}",
         };
     }
@@ -840,6 +849,16 @@ public sealed class CourierSession
     }
 
     /// <summary>
+    /// The units a supply plan leaves with their source (<see cref="CourierPlan.Unplaced"/>) as one message: how many
+    /// stayed, with whom, and the storage home or limit that kept them there.
+    /// </summary>
+    internal string UnplacedSummary(QuartermasterRuntimeSnapshot runtime, IEnumerable<Refusal> unplaced) =>
+        string.Join("; ", unplaced.Select(refusal => refusal.Code.StartsWith("Home", StringComparison.Ordinal)
+            ? RefusalDetail(runtime, refusal)
+            : $"{Units(refusal)}{refusal.Name} {Stay(refusal)} with {refusal.Source ?? "the source"}: {RefusalDetail(runtime, refusal)}")
+            .Distinct(StringComparer.Ordinal));
+
+    /// <summary>
     /// A refusal's container in plain words: "Name's bags" or "Name's retainer Retainer"; the character alone when the
     /// refusal predates container context.
     /// </summary>
@@ -856,6 +875,7 @@ public sealed class CourierSession
     }
 
     private static string Units(Refusal refusal) => refusal.Units is { } units ? $"{units:N0} " : "";
+    private static string Stay(Refusal refusal) => refusal.Units == 1 ? "stays" : "stay";
     private static string Slots(int slots) => slots == 1 ? "1 slot" : $"{slots:N0} slots";
     private static string Claimed(int? observed, int free) =>
         observed is { } seen && seen > free ? $" ({seen:N0} before earlier moves in this plan claimed them)" : "";
@@ -1155,6 +1175,11 @@ public sealed class CourierSession
                 => $"{who}'s trade receipt does not show the full hand-in",
             "SettleSentBagsChanged" => $"{who}'s bags changed since the trade",
             "CarrierRunConflict" => $"{who} is holding another run",
+            "ListOnArrivalStopped" => "Listing on arrival stopped",
+            "ListOnArrivalTimedOut" => "Listing on arrival timed out",
+            "ListOnArrivalNotStarted" or "ListOnArrivalUnavailable" => "Listing on arrival could not start",
+            "ListOnArrivalPlanChanged" => "Listing Plan changed mid-supply",
+            "ListOnArrivalStockUnobserved" => "Delivered stock not observed",
             _ when code.EndsWith("Deadline", StringComparison.Ordinal) => "Timed out",
             _ => "Run stopped",
         };
@@ -1186,6 +1211,7 @@ public sealed class CourierSession
         nameof(CourierPhase.ReturnDestinationHome) => "Returning home",
         nameof(CourierPhase.Finish) => "Finishing",
         nameof(CourierPhase.Claim) => "Reserving carrier stock",
+        nameof(CourierPhase.List) => "Listing on the market board",
         nameof(CourierCommand.Travel) => "Traveling to the meeting bell",
         nameof(CourierCommand.Receive) => "Receiving a trade",
         nameof(CourierCommand.Send) => "Trading back",

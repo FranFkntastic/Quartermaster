@@ -123,6 +123,9 @@ public sealed record CharacterMarketRun(OwnerScope Character, ListingPlan Plan, 
 /// stock beyond its own reserve; the rest is drawn from that reserve to fill the destination's unfilled listings, so it
 /// moves craft need to the source instead of reducing it. <see cref="RetainerId"/>, when set, names the destination
 /// retainer to deposit into; otherwise the units land in the destination's bags, ready to list.
+/// <see cref="ListQuantity"/> is the part of <see cref="Quantity"/> the destination puts on the market board as it
+/// arrives (supplied units fill its unfilled listings first); the rest is the destination's reserve share, which is kept
+/// and so needs a storage home.
 /// </summary>
 public sealed record MultiCharacterSupplyTransfer(
     OwnerScope Source,
@@ -132,7 +135,8 @@ public sealed record MultiCharacterSupplyTransfer(
     ItemQualityPolicy Quality,
     int Quantity,
     int AboveReserveQuantity,
-    ulong? RetainerId = null)
+    ulong? RetainerId = null,
+    int ListQuantity = 0)
 {
     public bool IsHq => Quality == ItemQualityPolicy.HqOnly;
 
@@ -334,10 +338,17 @@ public static class MultiCharacterMarketRunPlanner
                         fromReserve[index] = quantity;
                         supplied += quantity;
                     }
+                    // Supplied units list first: every reserve-sourced unit is listed, and the stock beyond reserves
+                    // covers what is left of the unfilled listings before any of it becomes the destination's reserve.
+                    var listLeft = Math.Min(supplied, listingNeed) - fromReserve.Sum();
                     for (var index = 0; index < sources.Count; index++)
                         if (fromAbove[index] + fromReserve[index] > 0)
+                        {
+                            var listAbove = Math.Min(fromAbove[index], Math.Max(0, listLeft));
+                            listLeft -= listAbove;
                             transfers.Add(new(sources[index].Character with { }, destination.Character with { }, key.ItemId, name,
-                                key.Quality, fromAbove[index] + fromReserve[index], fromAbove[index]));
+                                key.Quality, fromAbove[index] + fromReserve[index], fromAbove[index], ListQuantity: fromReserve[index] + listAbove));
+                        }
                 }
                 needs.Add(new(destination.Character, key.ItemId, name, key.Quality, need, supplied));
             }

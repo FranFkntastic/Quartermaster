@@ -418,6 +418,10 @@ public sealed class Plugin : IDalamudPlugin
         multiCharacterMarketRuns = new(marketRuns, courier, courierGame, automation, autoRetainerSuppression, () => runtimeSnapshots.Current,
             CurrentOwner, scanner.ResolveItemMetadata, multiCharacterRunStore, message => log.Warning(message), message => log.Information(message));
         multiCharacterMarketRuns.Restore(multiCharacterRunStore.Load());
+        // Supply a destination is about to list goes on the board as it arrives, a hand-in batch at a time.
+        var listOnArrival = new ListOnArrivalMarketPort(marketRuns, () => runtimeSnapshots.Current, message => log.Warning(message), message => log.Information(message));
+        listOnArrival.Listed += multiCharacterMarketRuns.RecordArrivalListing;
+        courier.Conductor.Listing = listOnArrival;
         courierPeer.OwnerActiveRun = courier.Conductor.ActiveRun;
         var courierWorldRegion = courier.WorldRegion!;
         ipc.AttachCourier(new Interop.CourierIpcService(providerInstanceId, courier,

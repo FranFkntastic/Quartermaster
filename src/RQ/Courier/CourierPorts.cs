@@ -146,6 +146,25 @@ public interface IInventoryObservationPort
 {
     Task<Result<InventoryView>> ObserveAsync(Deadline deadline);
 }
+/// <summary>
+/// Lists a hand-in batch the plan marks list-on-arrival (<see cref="CourierPlan.ListsOnArrival(Shipment)"/>) on the
+/// market board, from the logged-in destination's bags, before the courier hands in the next batch
+/// (<see cref="CourierPhase.List"/>). The pass is level-triggered against the Listing Plan the courier plan was built
+/// from: it posts only that plan's listings up to their counts, so running it again after an interruption lists
+/// nothing twice. It never touches custody. Succeeded means the pass ran clean or had nothing to list; units it could
+/// not list stay in the bags. Failed means it stopped (a market-board lockout included) and must not be retried
+/// blindly; Cancelled means the run's own stop ended it.
+/// </summary>
+public interface ICourierListingPort
+{
+    /// <param name="plan">The running courier plan; its id and revision are the Listing Plan's.</param>
+    /// <param name="bags">The destination's bags as the conductor just observed them, the batch included.</param>
+    /// <param name="batch">The delivered list-on-arrival shipments to list.</param>
+    /// <param name="lease">The conductor's automation lease, which the pass runs under.</param>
+    /// <param name="mayContinue">False once the run is stopping: the pass ends at its next step.</param>
+    Task<Result<bool>> ListAsync(CourierPlan plan, InventoryView bags, ImmutableArray<Shipment> batch, IDisposable lease,
+        Func<bool> mayContinue, Deadline deadline);
+}
 
 /// <summary>
 /// A hand-off settled from both sides' bags: Moved and Rest split its batch; Outside lists changes either side made outside

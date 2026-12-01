@@ -246,7 +246,7 @@ public sealed class MarketRunExecutor(
     public static bool HasWork(MarketRunEvaluation evaluation, bool reorganizeRetainers) =>
         HasListingWork(evaluation) || evaluation.StowUnits > 0 || reorganizeRetainers && evaluation.MoveUnits > 0;
 
-    private static bool HasListingWork(MarketRunEvaluation evaluation) => evaluation.Retainers.Any(r => r.Assignments.Any(a =>
+    internal static bool HasListingWork(MarketRunEvaluation evaluation) => evaluation.Retainers.Any(r => r.Assignments.Any(a =>
         a.ShortListings is { IsKnown: true, Value: > 0 } || a.RepriceListings is { IsKnown: true, Value: > 0 }));
 
     /// <param name="plan">The saved plan to run.</param>
@@ -260,21 +260,40 @@ public sealed class MarketRunExecutor(
         lock (persistenceGate)
         {
             if (!CanStart) return Task.CompletedTask;
-            return ActiveTask = RunCoreAsync(plan, evaluation, draftDirty, reorganizeRetainers, ownerPlacements ?? []);
+            return ActiveTask = RunCoreAsync(plan, evaluation, draftDirty, reorganizeRetainers, ownerPlacements ?? [], null);
+        }
+    }
+
+    /// <summary>
+    /// A listing pass inside another automation that already holds the lease (the courier listing a hand-in batch on
+    /// arrival): the same run as <see cref="RunAsync"/>, listing only, nothing stowed or relocated, under
+    /// <paramref name="lease"/> instead of one of its own. The lease stays with its holder; the task ends only once every
+    /// late session call of the pass has settled, so the holder never moves on beside one. Does not start (a completed
+    /// task, <see cref="Result"/> unchanged) while another run is going, the last one needs review, or the lease is
+    /// not the held one.
+    /// </summary>
+    internal Task RunBorrowedAsync(ListingPlan plan, MarketRunEvaluation evaluation, IDisposable lease)
+    {
+        lock (persistenceGate)
+        {
+            if (disposed || IsRunning || !automation.Owns(lease) || Result?.RequiresAcknowledgement == true || PersistenceError is not null)
+                return Task.CompletedTask;
+            return ActiveTask = RunCoreAsync(plan, evaluation, false, false, [], lease);
         }
     }
 
     private async Task RunCoreAsync(ListingPlan plan, MarketRunEvaluation evaluation, bool draftDirty, bool reorganizeRetainers,
-        IReadOnlyList<ItemPlacementRule> ownerPlacements)
+        IReadOnlyList<ItemPlacementRule> ownerPlacements, IDisposable? borrowed)
     {
         var listingWork = HasListingWork(evaluation);
         if (draftDirty || !evaluation.IsComplete || evaluation.PlanId != plan.Id || evaluation.PlanRevision != plan.Revision ||
             !HasWork(evaluation, reorganizeRetainers)) return;
         // One snapshot for the whole run, scoped to the plan's own items: nothing outside the plan is ever stowed or moved.
         var placements = MarketRunPlanner.PlanPlacements(plan, ownerPlacements).Select(PlacementCatalog.Copy).ToArray();
-        if (!automation.TryAcquire("market run", out var lease)) return;
+        var lease = borrowed;
+        if (lease is null && !automation.TryAcquire("market run", out lease)) return;
         {
-            if (Interlocked.CompareExchange(ref running, 1, 0) != 0) { lease!.Dispose(); return; }
+            if (Interlocked.CompareExchange(ref running, 1, 0) != 0) { if (borrowed is null) lease!.Dispose(); return; }
             var calls = new ConcurrentBag<Task>();
             MarketRunDeadline.Calls.Value = calls;
             Interlocked.Exchange(ref cancelled, 0);
@@ -400,14 +419,18 @@ public sealed class MarketRunExecutor(
                 finally
                 {
                     var pending = calls.Where(t => !t.IsCompleted).ToArray();
-                    void Release() { try { scope?.Dispose(); } finally { lease!.Dispose(); } }
+                    // A borrowed lease is its holder's to release.
+                    void Release() { try { scope?.Dispose(); } finally { if (borrowed is null) lease!.Dispose(); } }
+                    Task? late = null;
                     try
                     {
                         if (pending.Length == 0) Release();
-                        else _ = Task.WhenAll(pending).ContinueWith(t => { _ = t.Exception; Release(); },
+                        else late = Task.WhenAll(pending).ContinueWith(t => { _ = t.Exception; Release(); },
                             CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                     }
                     finally { MarketRunDeadline.Calls.Value = null; Volatile.Write(ref running, 0); }
+                    // The holder of a borrowed lease waits on this task before it does anything else under it.
+                    if (borrowed is not null && late is not null) await late.ConfigureAwait(false);
                 }
             }
         }
