@@ -48,6 +48,11 @@ internal sealed partial class ListingMarketView
     private ItemKey? focused;
     private ulong? focusedWho;
     private bool scrollToFocused;
+    // The row that owns the focused-item bridge aliases this frame: fixed before the rows draw, because a click moves the
+    // focus mid-frame and two rows would otherwise both claim the alias.
+    private ItemKey? aliasOwner;
+    // The bulk Floor field's text while it is being edited.
+    private string? bulkFloor;
     private readonly TableSelectionModel<ItemKey> itemSelection = new();
     private readonly DalamudSelectionBar terracingBar = new("RQTerracingSelectionBar");
     // Floors typed into the table but not yet Set, per plan.
@@ -246,7 +251,7 @@ internal sealed partial class ListingMarketView
         ImGui.EndChild();
     }
 
-    /// <summary>The selection bar in the Stock tab's convention: Select visible, Select changed, Set, the Profile, Clear.</summary>
+    /// <summary>The selection bar in the Stock tab's convention: Select visible, Select changed, Floor, Set, the Profile, Clear.</summary>
     private void DrawTerracingSelectionBar()
     {
         var rows = Rows();
@@ -277,10 +282,44 @@ internal sealed partial class ListingMarketView
                 changed > 0, SelectChanged, $"changed={changed:N0}");
 
             var selected = rows.Where(r => itemSelection.IsSelected(r.Key)).ToArray();
+            var floored = selected.Where(r => r.Planned > 0).ToArray();
+            void StageFloors(int value)
+            {
+                foreach (var row in SelectedRows().Where(r => r.Planned > 0)) StageFloor(row, value);
+            }
+            var floors = floored.Select(r => r.Floor).Distinct().ToArray();
+            var common = (Text: floors.Length == 1 ? ListingPlanInput.Display(floors[0], true) : string.Empty, Mixed: floors.Length > 1);
+            var floorWidth = 84 * ImGuiHelpers.GlobalScale;
+            DalamudUiLayout.SameLineIfFits(ImGui.CalcTextSize("Floor").X + ImGui.GetStyle().ItemSpacing.X + floorWidth);
+            ImGui.BeginDisabled(floored.Length == 0);
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted("Floor");
+            ImGui.SameLine();
+            if (ListingWorkspace.BulkField("##terracing-bulk-floor", ref bulkFloor, common, floorWidth) is { } typed &&
+                ListingPlanInput.Commit(typed, ListingPlanInput.MaxUnitPrice) is > 0 and var floorValue)
+                StageFloors(floorValue);
+            ImGui.EndDisabled();
+            Registry?.RegisterLastAction("quartermaster.listings.market.terracing.floor",
+                "Floor price for every selected item (gil); Set writes them into the plan", AgentBridgeUiControlKind.Input,
+                floored.Length > 0, false, common.Mixed ? "Mixed" : common.Text,
+                new AgentBridgeActionArgumentSchema([new("price", AgentBridgeActionArgumentKind.Integer, Required: true, Minimum: 1,
+                    Maximum: ListingPlanInput.MaxUnitPrice)]),
+                arguments =>
+                {
+                    if (arguments is not { ValueKind: JsonValueKind.Object } a || !a.TryGetProperty("price", out var p) || !p.TryGetInt32(out var v) || v < 1)
+                        return AgentBridgeUiActionResult.Fail("price is a whole number of gil, at least 1.");
+                    var targets = SelectedRows().Count(r => r.Planned > 0);
+                    if (targets == 0) return AgentBridgeUiActionResult.Fail("No selected item has planned slots.");
+                    StageFloors(Math.Min(v, ListingPlanInput.MaxUnitPrice));
+                    return AgentBridgeUiActionResult.Ok($"Floor {Math.Min(v, ListingPlanInput.MaxUnitPrice):N0} staged for {targets:N0} items; Set writes it into the plan.");
+                });
+
+            // A bulk Floor committed this frame (by clicking Set itself) restages the rows; Set reads them afresh.
+            selected = SelectedRows();
             var settable = selected.Count(r => r.Change > 0);
             DalamudUiLayout.SameLineIfFits("Set");
             ImGui.BeginDisabled(settable == 0);
-            if (UiLayout.PrimaryButton("Set##terracing-set")) SetRows(selected);
+            if (UiLayout.PrimaryButton("Set##terracing-set")) SetRows(SelectedRows());
             ImGui.EndDisabled();
             if (settable == 0 && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip(hasSelection ? "The selected items already match their staircase" : "No items selected");
@@ -295,7 +334,7 @@ internal sealed partial class ListingMarketView
                     return AgentBridgeUiActionResult.Ok($"{SetRows(now)} slot prices changed.");
                 });
 
-            var common = selected.Length > 0 && selected.All(r => r.Profile == selected[0].Profile) ? selected[0].Profile : -1;
+            var shared = selected.Length > 0 && selected.All(r => r.Profile == selected[0].Profile) ? selected[0].Profile : -1;
             void Apply(int profile)
             {
                 foreach (var row in SelectedRows()) ChooseProfile(row.Key, profile);
@@ -307,10 +346,10 @@ internal sealed partial class ListingMarketView
             ImGui.SameLine(0, 0);
             ImGui.SetCursorPosY(y + ImGui.GetStyle().FramePadding.Y);
             ImGui.BeginDisabled(!hasSelection);
-            if (TerraceEditor.Segment("terracing-selection-profile", ProfileOptions, common) is { } chosen) Apply(chosen);
+            if (TerraceEditor.Segment("terracing-selection-profile", ProfileOptions, shared) is { } chosen) Apply(chosen);
             ImGui.EndDisabled();
             Registry?.RegisterLastAction("quartermaster.listings.market.terracing.profile", "How the selected items terrace",
-                AgentBridgeUiControlKind.Select, hasSelection, false, ProfileValue(common), ProfileSchema,
+                AgentBridgeUiControlKind.Select, hasSelection, false, ProfileValue(shared), ProfileSchema,
                 arguments =>
                 {
                     if (ProfileArgument(arguments) is not { } profile)
@@ -367,6 +406,7 @@ internal sealed partial class ListingMarketView
         }
         var style = ImGui.GetStyle();
         var minimum = ImGui.GetFrameHeight();
+        aliasOwner = focused;
         if (scrollToFocused)
         {
             scrollToFocused = false;
@@ -496,7 +536,7 @@ internal sealed partial class ListingMarketView
         var value = row.Pending > 0 ? $"{row.Floor:N0} (pending)" : row.Floor > 0 ? row.Floor.ToString("N0") : string.Empty;
         Registry?.RegisterLastAction(BridgeId(row, "floor"), $"Floor price to Set for {row.Name} {row.Key.Label} (gil); empty uses the planned Floor",
             AgentBridgeUiControlKind.Input, true, false, value, schema, Type);
-        if (focused == row.Key)
+        if (aliasOwner == row.Key)
             Registry?.RegisterLastAction("quartermaster.listings.market.floor", "Floor price to Set for the focused item (gil); empty uses the planned Floor",
                 AgentBridgeUiControlKind.Input, true, false, value, schema, Type);
     }
@@ -519,7 +559,7 @@ internal sealed partial class ListingMarketView
         }
         Registry?.RegisterLastAction(BridgeId(row, "profile"), $"How {row.Name} {row.Key.Label} terraces", AgentBridgeUiControlKind.Select,
             true, false, ProfileValue(row.Profile), ProfileSchema, Choose);
-        if (focused == row.Key)
+        if (aliasOwner == row.Key)
             Registry?.RegisterLastAction("quartermaster.listings.market.terrace-profile", "How the focused item terraces",
                 AgentBridgeUiControlKind.Select, true, false, ProfileValue(row.Profile), ProfileSchema, Choose);
     }
