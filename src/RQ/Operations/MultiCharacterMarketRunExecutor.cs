@@ -374,7 +374,7 @@ public sealed class MultiCharacterMarketRunExecutor
                 foreach (var unobserved in planned.UnobservedCharacters)
                     Add(record, $"{unobserved.CharacterName} has not been observed on this client: it supplies nothing and is evaluated once logged in.");
                 foreach (var unobserved in planned.UnobservedScope)
-                    Add(record, $"{unobserved.CharacterName} has not been observed on this client: its stock supplies nothing and the plan's reserves are unknown.");
+                    Add(record, $"{unobserved.CharacterName} has not been observed on this client: its stock supplies nothing and counts toward no reserve until it is observed.");
                 if (transfers.Count == 0 && planned.Needs.Any(need => need.UncoveredUnits is { IsKnown: true, Value: > 0 }))
                     record.SupplyDetail = "No spare stock elsewhere in the plan's scope.";
             }

@@ -384,7 +384,7 @@ public static class MultiCharacterMarketRunPlanner
         return planned with
         {
             ScopeItems = keys.Select(entry => ScopeItem(plan, entry.Key, sources.Select(source => source.Character).ToArray(),
-                unobserved.Concat(unobservedScope).ToArray(), post, projectionsByCharacter)).ToArray(),
+                unobserved, post, projectionsByCharacter)).ToArray(),
         };
     }
 
@@ -392,6 +392,13 @@ public static class MultiCharacterMarketRunPlanner
     /// One item over the whole scope once the supply leg and every listing pass have landed: what each scope character
     /// still holds (a listing character's post-supply run; any other character's stock less what the courier takes),
     /// and the craft that covers the unfilled listings plus the plan-wide reserve shortfall, counted once.
+    /// <para>
+    /// A listing character that is unobserved, or whose listings or stock of the item are unknown, leaves the item unknown:
+    /// its unfilled listings could be anything. A character that does not list the item and whose stock is unobserved or
+    /// incomplete only ever adds units (the courier never draws on unknown stock), so the observed figures are a floor:
+    /// when they already cover the listings and the reserve, the item is known (held is at least that, craft is 0);
+    /// otherwise it is unknown, naming the character whose stock could cover the rest.
+    /// </para>
     /// </summary>
     private static MultiCharacterScopeItem ScopeItem(ListingPlan plan, ListingItemKey key, IReadOnlyList<OwnerScope> scope,
         IReadOnlyList<OwnerScope> unobserved, MultiCharacterPostSupply post, IReadOnlyDictionary<ulong, BrowserProjection> projections)
@@ -401,6 +408,8 @@ public static class MultiCharacterMarketRunPlanner
         string? reason = unobserved.FirstOrDefault() is { } missing ? $"{missing.CharacterName} has not been observed on this client." : null;
         var quality = key.Quality == ItemQualityPolicy.HqOnly ? FfxivItemQuality.HQ : FfxivItemQuality.NQ;
         long held = 0, unfilled = 0, pulled = 0;
+        // Set when a non-listing character's stock is unknown: the observed figures are then only a floor.
+        string? floorOnly = null;
         foreach (var character in scope)
         {
             if (reason is not null) break;
@@ -421,14 +430,14 @@ public static class MultiCharacterMarketRunPlanner
             // A character that does not list the item keeps its whole stock of it, less what the courier takes away.
             if (projections.GetValueOrDefault(character.LocalContentId ?? 0) is not { } projection)
             {
-                reason = $"{character.CharacterName} has not been observed on this client.";
-                break;
+                floorOnly ??= $"{character.CharacterName} has not been observed on this client.";
+                continue;
             }
             var spare = MarketRunPlanner.SpareUnits(projection, key);
             if (!spare.IsKnown)
             {
-                reason = $"{character.CharacterName}: {spare.UnknownReason ?? "this item's stock is unknown."}";
-                break;
+                floorOnly ??= $"{character.CharacterName}: {spare.UnknownReason ?? "this item's stock is unknown."}";
+                continue;
             }
             held += spare.Value - post.Outbound(character, key.ItemId, key.Quality).Sum(transfer => transfer.Quantity)
                     + post.Inbound(character).Where(t => t.ItemId == key.ItemId && t.Quality == key.Quality).Sum(t => t.Quantity);
@@ -438,6 +447,8 @@ public static class MultiCharacterMarketRunPlanner
         // As one character's run counts it: unfilled listings plus the reserve the remaining stock cannot keep, less the
         // pulled listings that come back.
         var craft = Math.Max(0, unfilled + Math.Max(0, reserveUnits - (held - pulled)) - pulled);
+        if (floorOnly is not null && craft > 0)
+            return new(key.ItemId, key.Quality, reserve, reserveUnits, Evidence.Unknown<int>(floorOnly), Evidence.Unknown<int>(floorOnly));
         return new(key.ItemId, key.Quality, reserve, reserveUnits, Evidence.Known((int)Math.Min(held, int.MaxValue)),
             Evidence.Known((int)Math.Min(craft, int.MaxValue)));
     }
