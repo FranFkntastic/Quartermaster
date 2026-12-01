@@ -79,6 +79,8 @@ internal sealed partial class ListingMarketView
             pendingPlan = draft.PlanId;
             pendingFloors.Clear();
             floorEditing = null;
+            // A selection made in one plan never arms Set or Profile in another.
+            itemSelection.Clear();
         }
         var planned = draft.Assignments.Where(a => a.Enabled && a.ListingCount > 0)
             .GroupBy(a => new ItemKey(a.ItemId, a.Quality))
