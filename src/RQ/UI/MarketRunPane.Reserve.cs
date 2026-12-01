@@ -294,8 +294,9 @@ internal sealed partial class MarketRunPane
     }
 
     /// <summary>
-    /// Units the run lands in the item's homes ("+N"); the tooltip adds what arrives to be listed, what nothing takes and
-    /// what the courier refuses for another reason. Unknown ("—") when the item's supply plan could not be built.
+    /// Units the run lands in the item's homes ("+N"), else what stays unplaced or held back, else what arrives to be
+    /// listed; the tooltip itemizes all of them and the courier's refusals. Unknown ("—") when the item's supply plan
+    /// could not be built.
     /// </summary>
     private void DrawArrives(QuartermasterRuntimeSnapshot runtime, ReserveArrivals.Item flow)
     {
@@ -307,12 +308,15 @@ internal sealed partial class MarketRunPane
         }
         var lines = new List<string>();
         if (flow.HomeBound > 0) lines.Add($"{flow.HomeBound:N0} into homes");
-        lines.AddRange(flow.ToList.Select(entry => $"{entry.Units:N0} to list on {entry.Character.CharacterName}"));
-        if (flow.Unplaced > 0) lines.Add($"{flow.Unplaced:N0} unplaced");
+        lines.AddRange(flow.ToList.Select(entry => $"{entry.Units:N0} to list on {entry.Character.CharacterName} as they arrive"));
+        lines.AddRange(flow.ToBags.Select(entry => $"{entry.Units:N0} into {entry.Character.CharacterName}'s bags"));
+        if (flow.Unplaced > 0) lines.Add($"{flow.Unplaced:N0} unplaced, staying with the source");
         if (flow.Blocked > 0) lines.Add($"{flow.Blocked:N0} held back");
         lines.AddRange(RefusalLines(runtime, flow));
         if (flow.HomeBound > 0) RightAligned($"+{flow.HomeBound:N0}", IncomingColor);
         else if (flow.Unplaced + flow.Blocked > 0) RightAligned((flow.Unplaced + flow.Blocked).ToString("N0"), QuartermasterPalette.Amber);
+        // Units listed as they arrive never rest anywhere: shown in the "to list" colour, never as stock or unplaced.
+        else if (flow.ToList.Sum(entry => entry.Units) is var listing and > 0) RightAligned($"+{listing:N0}", QuartermasterPalette.Run);
         else return;
         if (lines.Count > 0 && ImGui.IsItemHovered()) ImGui.SetTooltip(string.Join("\n", lines));
     }
@@ -495,7 +499,7 @@ internal sealed partial class MarketRunPane
         foreach (var reason in RefusalLines(runtime, flow))
             ImGui.TextColored(QuartermasterPalette.Amber, reason);
         var chips = new DalamudChipFlow(ImGui.GetCursorPosX());
-        if ((flow.Unplaced > 0 || flow.Needs.Count > 0) && Fix(runtime, item, homes, flow) is { } fix)
+        if (flow.SuggestsFallback && Fix(runtime, item, homes, flow) is { } fix)
         {
             var text = $"Add {HomeLabel(runtime, fix.Character, fix.Retainer, fix.Name)} as fallback";
             chips.Next(DalamudUiLayout.ButtonWidth(text));

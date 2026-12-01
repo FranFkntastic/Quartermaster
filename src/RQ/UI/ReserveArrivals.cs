@@ -11,44 +11,74 @@ namespace RQ.UI;
 /// character's own stow routes. Nothing here re-plans; every figure is a projection of those plans.
 /// </summary>
 /// <remarks>
-/// <see cref="HomeBound"/> is the one place that decides whether a courier shipment lands in a home retainer or in a
-/// character's bags to be listed: when the supply builder changes where delivered units go, change it there.
+/// <para>The supply plan maps onto the projection member by member:</para>
+/// <list type="bullet">
+/// <item>Shipments <see cref="CourierPlan.ListsOnArrival(Shipment)"/> marks arrive to be listed (<see cref="Item.ToList"/>):
+/// never bag stock, never a home, never unplaced.</item>
+/// <item>Every other shipment rests at its <see cref="Shipment.To"/>, a home retainer (<see cref="Item.Homes"/>, and that
+/// retainer's <see cref="Room"/>).</item>
+/// <item><see cref="CourierPlan.Unplaced"/> is what stays with its source (<see cref="Item.Unplaced"/>): the Unplaced
+/// row and the item's exception state.</item>
+/// <item><see cref="CourierPlan.Refusals"/> hold the item back under their own reason (<see cref="Item.Blocked"/>).</item>
+/// </list>
+/// <see cref="Lands"/> is the one place that decides where a delivered shipment ends up: when the supply builder
+/// changes where delivered units go, change it there.
 /// </remarks>
 internal sealed class ReserveArrivals
 {
+    /// <summary>Where a supply shipment's units end up.</summary>
+    internal enum Landing
+    {
+        /// <summary>Into the destination's bags a batch at a time, each batch listed before the next.</summary>
+        List,
+        /// <summary>Into a home retainer, where they stay.</summary>
+        Home,
+        /// <summary>Into the destination's bags, where they stay (the supply builder plans none today).</summary>
+        Bags,
+    }
+
     /// <summary>One item's planned movements.</summary>
     internal sealed class Item
     {
         /// <summary>Units arriving in each home retainer, by retainer id.</summary>
         public Dictionary<ulong, int> Homes { get; } = [];
 
-        /// <summary>Units arriving in a character's bags, to be listed there.</summary>
+        /// <summary>Units arriving in a character's bags to be listed there on arrival.</summary>
         public List<(OwnerScope Character, int Units)> ToList { get; } = [];
+
+        /// <summary>Units arriving in a character's bags to stay there.</summary>
+        public List<(OwnerScope Character, int Units)> ToBags { get; } = [];
 
         /// <summary>Units leaving a container on another character's behalf (bags when the retainer is null).</summary>
         public List<(OwnerScope Character, ulong? Retainer, int Units)> Departures { get; } = [];
 
-        /// <summary>Units the plans move that no container takes: no home, or every home out of room.</summary>
+        /// <summary>Units no home takes, which stay where they are: <see cref="CourierPlan.Unplaced"/> and the local stow's remainder.</summary>
         public int Unplaced { get; set; }
 
-        /// <summary>Units the supply courier refuses for a reason other than room; <see cref="Refusals"/> says why.</summary>
+        /// <summary>
+        /// Some unplaced units would go to another home if there were one: no home, every home full or at its cap. Units
+        /// held back only by an unobserved home wait on an observation instead, so no fallback is suggested for them.
+        /// </summary>
+        public bool SuggestsFallback { get; set; }
+
+        /// <summary>Units the supply courier refuses outright; <see cref="Refusals"/> says why.</summary>
         public int Blocked { get; set; }
 
-        /// <summary>The supply courier's refusals of this item other than room, each surfaced under its own reason.</summary>
+        /// <summary>The supply courier's refusals of this item, each surfaced under its own reason.</summary>
         public List<Refusal> Refusals { get; } = [];
 
         /// <summary>The item is supplied by courier but no supply plan could be built: its arrivals are unknown.</summary>
         public bool Unknown { get; set; }
 
-        /// <summary>Slots a refused home retainer would have needed, by retainer id.</summary>
+        /// <summary>Slots a full home retainer would need for the units it cannot take, by retainer id.</summary>
         public Dictionary<ulong, int> Needs { get; } = [];
 
         public int HomeBound => Homes.Values.Sum();
 
         public int Arriving(ulong retainerId) => Homes.GetValueOrDefault(retainerId);
 
-        /// <summary>Something the user has to resolve: units with nowhere to go, or a home without room.</summary>
-        public bool Exception => Unplaced > 0 || Blocked > 0 || Needs.Count > 0;
+        /// <summary>Something the user has to resolve: units with nowhere to go, a full home, or a refused line.</summary>
+        public bool Exception => Unplaced > 0 || Blocked > 0 || Refusals.Count > 0 || Needs.Count > 0;
     }
 
     /// <summary>One local stow route: units moving from the logged-in character's bags to its own retainers.</summary>
@@ -57,8 +87,8 @@ internal sealed class ReserveArrivals
 
     public static ReserveArrivals Empty { get; } = new([], [], false);
 
-    /// <summary>Refusal codes that mean no room: those units count as unplaced; any other refusal blocks them.</summary>
-    internal static bool RoomRefusal(Refusal refusal) => refusal.Code is "DestinationFull" or "BagSlotLimit";
+    /// <summary>Unplaced codes a fallback home would fix (<see cref="Item.SuggestsFallback"/>).</summary>
+    internal static bool FallbackFixes(string code) => code is "HomeFull" or "HomeAtCap" or "HomeMissing";
 
     private static readonly Item None = new();
     private readonly Dictionary<(uint ItemId, ItemQualityPolicy Quality), Item> items;
@@ -83,14 +113,17 @@ internal sealed class ReserveArrivals
 
     public int UnplacedUnits => items.Values.Sum(item => item.Unplaced);
 
-    /// <summary>Whether a delivered shipment lands in a home retainer rather than in the destination's bags to be listed.</summary>
-    internal static bool HomeBound(Shipment shipment) => shipment.To is not null;
+    /// <summary>Where a delivered supply shipment's units end up.</summary>
+    internal static Landing Lands(CourierPlan plan, Shipment shipment) =>
+        plan.ListsOnArrival(shipment) ? Landing.List : shipment.To is not null ? Landing.Home : Landing.Bags;
 
+    /// <param name="stackSize">The item's stack size, to count the slots a full home would need.</param>
     public static ReserveArrivals Build(
         CourierPlan? supply,
         IReadOnlyList<MultiCharacterSupplyTransfer> transfers,
         IReadOnlyList<CourierLocation> locations,
-        IReadOnlyList<LocalStow> local)
+        IReadOnlyList<LocalStow> local,
+        Func<uint, int> stackSize)
     {
         var items = new Dictionary<(uint, ItemQualityPolicy), Item>();
         Item At((uint, ItemQualityPolicy) key) => items.TryGetValue(key, out var item) ? item : items[key] = new Item();
@@ -102,6 +135,12 @@ internal sealed class ReserveArrivals
             if (!into.TryGetValue(retainer, out var list)) into[retainer] = list = [];
             list.Add(shipment);
         }
+        static void Count(List<(OwnerScope Character, int Units)> into, OwnerScope character, int units)
+        {
+            var index = into.FindIndex(entry => entry.Character.Matches(character));
+            if (index < 0) into.Add((character, units));
+            else into[index] = (into[index].Character, into[index].Units + units);
+        }
 
         var keys = transfers.Select(t => (t.ItemId, t.Quality)).Distinct().ToArray();
         (uint, ItemQualityPolicy)? KeyOf(uint item, bool hq)
@@ -111,18 +150,16 @@ internal sealed class ReserveArrivals
             var any = (item, ItemQualityPolicy.Any);
             return keys.Contains(any) ? any : null;
         }
+        // Refusals and unplaced entries carry only their line, which names its item variant (MultiCharacterSupplyCourier.LineId).
+        (uint, ItemQualityPolicy)? LineKey(Guid line) =>
+            supply is not null && Operations.MultiCharacterSupplyCourier.LineItem(supply.PlanId, line) is { } found && keys.Contains(found)
+                ? found : null;
 
         var shipped = new Dictionary<(uint, ItemQualityPolicy), int>();
+        var stays = new Dictionary<(uint, ItemQualityPolicy), int>();
+        // Slots each full home would need for the units it cannot take, per item.
+        var fullHomes = new Dictionary<(uint, ItemQualityPolicy), Dictionary<ulong, int>>();
         var supplyUnknown = supply is null && transfers.Count > 0;
-        // Refusals carry only their line; each supply line names its item variant (MultiCharacterSupplyCourier.LineId).
-        bool LineKey(Guid line, out (uint, ItemQualityPolicy) key)
-        {
-            key = default;
-            if (supply is null || Operations.MultiCharacterSupplyCourier.LineItem(supply.PlanId, line) is not { } found || !keys.Contains(found)) return false;
-            key = found;
-            return true;
-        }
-        var blocked = new HashSet<(uint, ItemQualityPolicy)>();
         if (supply is not null)
         {
             foreach (var shipment in supply.Trips.SelectMany(trip => trip.Manifest))
@@ -130,34 +167,41 @@ internal sealed class ReserveArrivals
                 if (shipment.IsGil || shipment.Units <= 0 || KeyOf(shipment.Item, shipment.Hq) is not { } key) continue;
                 var item = At(key);
                 shipped[key] = shipped.GetValueOrDefault(key) + shipment.Units;
-                if (HomeBound(shipment))
+                switch (Lands(supply, shipment))
                 {
-                    item.Homes[shipment.To!.Value] = item.Arriving(shipment.To.Value) + shipment.Units;
-                    Add(incoming, shipment.To.Value, shipment);
-                }
-                else
-                {
-                    var index = item.ToList.FindIndex(entry => entry.Character.Matches(shipment.Destination));
-                    if (index < 0) item.ToList.Add((shipment.Destination, shipment.Units));
-                    else item.ToList[index] = (item.ToList[index].Character, item.ToList[index].Units + shipment.Units);
+                    case Landing.List:
+                        Count(item.ToList, shipment.Destination, shipment.Units);
+                        break;
+                    case Landing.Home:
+                        item.Homes[shipment.To!.Value] = item.Arriving(shipment.To.Value) + shipment.Units;
+                        Add(incoming, shipment.To.Value, shipment);
+                        break;
+                    default:
+                        Count(item.ToBags, shipment.Destination, shipment.Units);
+                        break;
                 }
                 var from = item.Departures.FindIndex(entry => entry.Retainer == shipment.From && entry.Character.Matches(shipment.Source));
                 if (from < 0) item.Departures.Add((shipment.Source, shipment.From, shipment.Units));
                 else item.Departures[from] = (item.Departures[from].Character, shipment.From, item.Departures[from].Units + shipment.Units);
                 if (shipment.From is { } source) Add(outgoing, source, shipment);
             }
-            foreach (var refusal in supply.Refusals)
+            foreach (var entry in supply.Unplaced)
             {
-                if (!LineKey(refusal.Line, out var key)) continue;
+                if (LineKey(entry.Line) is not { } key || entry.Units is not { } units || units <= 0) continue;
                 var item = At(key);
-                if (!RoomRefusal(refusal))
+                item.Unplaced += units;
+                stays[key] = stays.GetValueOrDefault(key) + units;
+                if (FallbackFixes(entry.Code)) item.SuggestsFallback = true;
+                // A full home carries the math: the slots it would need for what it cannot take.
+                if (entry is { Code: "HomeFull", To.Retainer: { } retainer })
                 {
-                    item.Refusals.Add(refusal);
-                    blocked.Add(key);
+                    if (!fullHomes.TryGetValue(key, out var homes)) fullHomes[key] = homes = [];
+                    homes[retainer] = homes.GetValueOrDefault(retainer) + ((units + Math.Max(1, stackSize(key.Item1)) - 1) / Math.Max(1, stackSize(key.Item1)));
                 }
-                else if (refusal is { Code: "DestinationFull", To.Retainer: { } retainer })
-                    item.Needs[retainer] = Math.Max(item.Needs.GetValueOrDefault(retainer), refusal.SlotsNeeded ?? 1);
             }
+            foreach (var refusal in supply.Refusals)
+                if (LineKey(refusal.Line) is { } key)
+                    At(key).Refusals.Add(refusal);
         }
         foreach (var group in transfers.GroupBy(t => (t.ItemId, t.Quality)))
         {
@@ -167,15 +211,18 @@ internal sealed class ReserveArrivals
                 item.Unknown = true;
                 continue;
             }
-            if (group.Sum(t => t.Quantity) - shipped.GetValueOrDefault(group.Key) is not (var left and > 0)) continue;
-            // Units a line refuses for any reason but room are not unplaced: they wait on that reason.
-            if (blocked.Contains(group.Key)) item.Blocked += left;
-            else item.Unplaced += left;
+            if (item.Refusals.Count == 0) continue;
+            // A refused line moves nothing: the units its item receives that are neither shipped nor staying are held back.
+            var received = group.SelectMany(t => new[] { (t.Destination, t.Quantity), (t.Source, -t.Quantity) })
+                .GroupBy(move => (move.Item1.LocalContentId, move.Item1.CharacterName.ToUpperInvariant()))
+                .Sum(character => Math.Max(0, character.Sum(move => move.Item2)));
+            item.Blocked += Math.Max(0, received - shipped.GetValueOrDefault(group.Key) - stays.GetValueOrDefault(group.Key));
         }
 
         foreach (var stow in local)
         {
-            var item = At((stow.ItemId, stow.Quality));
+            var key = (stow.ItemId, stow.Quality);
+            var item = At(key);
             var hq = stow.Quality == ItemQualityPolicy.HqOnly;
             foreach (var (retainer, units) in stow.Allocations.Where(a => a.Units > 0))
             {
@@ -183,7 +230,12 @@ internal sealed class ReserveArrivals
                 Add(incoming, retainer, new Shipment(Guid.Empty, stow.ItemId, stow.ItemName, hq, units, stow.StackSize, null, retainer,
                     stow.Character, stow.Character));
             }
-            item.Unplaced += Math.Max(0, stow.Remaining);
+            // Bag units the stow finds no home room for stay in the bags: no home, or every home full.
+            if (stow.Remaining > 0)
+            {
+                item.Unplaced += stow.Remaining;
+                item.SuggestsFallback = true;
+            }
         }
 
         var rooms = new Dictionary<ulong, DalamudRoom>();
@@ -193,9 +245,13 @@ internal sealed class ReserveArrivals
             BagStock[] stock = location.Inventory.Stock.IsDefault ? [] : [.. location.Inventory.Stock];
             var taken = incoming.TryGetValue(retainer, out var into) ? CourierPlanner.SlotsAdded(stock, into) : 0;
             var freed = outgoing.TryGetValue(retainer, out var away) ? SlotsFreed(stock, away) : 0;
-            int? needs = items.Values.Select(item => item.Needs.GetValueOrDefault(retainer)).DefaultIfEmpty().Max() is var n and > 0 ? n : null;
-            rooms[retainer] = new DalamudRoom(CourierSession.RetainerSlots, location.Inventory.FreeSlots, taken, freed, needs);
+            var wanted = fullHomes.Values.Sum(homes => homes.GetValueOrDefault(retainer));
+            rooms[retainer] = new DalamudRoom(CourierSession.RetainerSlots, location.Inventory.FreeSlots, taken, freed,
+                wanted > 0 ? taken + wanted : null);
         }
+        foreach (var (key, homes) in fullHomes)
+            foreach (var (retainer, slots) in homes)
+                At(key).Needs[retainer] = slots;
         return new ReserveArrivals(items, rooms, supplyUnknown);
     }
 

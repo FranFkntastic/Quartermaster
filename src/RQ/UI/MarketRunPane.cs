@@ -104,8 +104,12 @@ internal sealed partial class MarketRunPane(Func<uint, uint?> resolveWorkshopPro
         else run = MarketRunPlanner.Evaluate(plan, runtime.Browser);
         stowByItem = [];
         var localStows = new List<ReserveArrivals.LocalStow>();
-        // Only this plan's items stow or relocate; placement for other items is never the run's business.
-        var placements = MarketRunPlanner.PlanPlacements(plan, PlacementCatalog.OwnerPlacements(runtime.State, runtime.Owner));
+        // Only this plan's items stow or relocate; placement for other items is never the run's business. A
+        // multi-character run stows by the plan owner's chain filtered to this character's retainers, exactly as the
+        // executor hands it to each character's market run (D7), so the preview and the run agree.
+        var placements = MarketRunPlanner.PlanPlacements(plan, multi is not null
+            ? MultiCharacterMarketRunExecutor.PlanOwnerPlacements(runtime.State, view.Owner, local)
+            : PlacementCatalog.OwnerPlacements(runtime.State, runtime.Owner));
         var bags = MarketRunPlanner.ProjectedStowRequests(plan.Id, placements, run, runtime.Browser.Items
             .SelectMany(i => i.Stacks).Where(s => s.ScopeKind == BrowserScopeKind.Player)
             .Select(s => (s.ItemId, s.Quality == FfxivItemQuality.HQ, s.Quantity)), runtime.Owner);
@@ -173,7 +177,8 @@ internal sealed partial class MarketRunPane(Func<uint, uint?> resolveWorkshopPro
             }
         }
         supplyPlan = multi is { SupplyTransfers.Count: > 0 } ? Courier?.SupplyPlan(runtime, view, multi.SupplyTransfers) : null;
-        arrivals = ReserveArrivals.Build(supplyPlan, multi?.SupplyTransfers ?? [], Courier?.Locations(runtime) ?? [], localStows);
+        arrivals = ReserveArrivals.Build(supplyPlan, multi?.SupplyTransfers ?? [], Courier?.Locations(runtime) ?? [], localStows,
+            id => session.MaxStack(runtime.Browser, id));
         planCharacters = PlanCharacters(runtime, view);
         placementOwner = view.Owner;
         items = MarketRunPresentation.DisplayItems(run, draft);
