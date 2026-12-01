@@ -567,8 +567,13 @@ internal sealed class ListingMarketView
     /// beneath, the Custom fields and curve (Custom only), and each character's staircase with what Set would change.
     /// Those sit side by side as columns when <paramref name="width"/> allows, else stack. Empty without a selection.
     /// </summary>
-    internal void DrawSelectedItem(float width)
+    /// <summary>The item card's height before its staircase column stretches to a shared card height; 0 when it doesn't stretch.</summary>
+    internal float SelectedNaturalHeight { get; private set; }
+
+    internal void DrawSelectedItem(float width, float pinBottom = 0)
     {
+        SelectedNaturalHeight = 0;
+        var cardTop = ImGui.GetCursorScreenPos().Y;
         if (selectedFigure is not { } f || session.Draft is null)
         {
             ImGui.TextDisabled("Select a Market cell");
@@ -713,7 +718,8 @@ internal sealed class ListingMarketView
         var view = Preview(state, pair, floor);
         if (columns)
         {
-            DrawStairColumn(view, floor, new Vector2(top.X + width - chartWidth, top.Y), chartWidth, bottom - top.Y);
+            var stair = DrawStairColumn(view, floor, new Vector2(top.X + width - chartWidth, top.Y), chartWidth, Math.Max(bottom, pinBottom) - top.Y);
+            SelectedNaturalHeight = Math.Max(bottom, top.Y + stair) - cardTop + (2 * TerraceEditor.CardPadding.Y);
             return;
         }
         if (!view.Resolution.IsFlat)
@@ -733,11 +739,11 @@ internal sealed class ListingMarketView
     /// The item card's staircase column: one inset panel at <paramref name="origin"/> holding each character's chart and
     /// steps, then what Set would change, at least <paramref name="minHeight"/> tall. A lone chart grows to fill it.
     /// </summary>
-    private static void DrawStairColumn(ItemPreview view, int floor, Vector2 origin, float width, float minHeight)
+    private static float DrawStairColumn(ItemPreview view, int floor, Vector2 origin, float width, float minHeight)
     {
         var s = ImGuiHelpers.GlobalScale;
         var charts = view.Resolution.IsFlat ? [] : view.Characters;
-        if (charts.Length == 0 && view.Listed == 0) return;
+        if (charts.Length == 0 && view.Listed == 0) return 0;
         var pad = new Vector2(8 * s, 6 * s);
         var inner = width - (2 * pad.X);
         var line = ImGui.GetTextLineHeight();
@@ -774,6 +780,7 @@ internal sealed class ListingMarketView
         ImGui.EndGroup();
         ImGui.SetCursorScreenPos(origin);
         ImGui.Dummy(new Vector2(width, height));
+        return natural + (2 * pad.Y);
     }
 
     /// <summary>A thin rule across a card's inner width.</summary>

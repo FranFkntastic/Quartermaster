@@ -601,9 +601,10 @@ internal sealed class ListingWorkspace
             var share = Market?.SelectedCustom == true ? 1.6f / 2.6f : 1.15f / 2.15f;
             var left = Math.Clamp(MathF.Floor((width - gap) * share), itemMin, width - gap - planMin);
             var target = Math.Max(itemCardHeight, planCardHeight);
-            itemCardHeight = TerraceEditor.Card("item", left, inner => Market?.DrawSelectedItem(inner), target);
-            ImGui.SameLine(0, gap);
             var pin = ImGui.GetCursorScreenPos().Y + target - TerraceEditor.CardPadding.Y;
+            var needed = TerraceEditor.Card("item", left, inner => Market?.DrawSelectedItem(inner, pin), target);
+            itemCardHeight = Market is { SelectedNaturalHeight: > 0 } market ? market.SelectedNaturalHeight : needed;
+            ImGui.SameLine(0, gap);
             TerraceEditor.Card("plan", width - gap - left, inner => DrawPlanDefaultCard(draft, inner, pin), target);
         }
         else
@@ -686,6 +687,8 @@ internal sealed class ListingWorkspace
     /// <summary>A divider, then Set flat (when terraced) and Apply to <paramref name="inheriting"/> items right-aligned (when any).</summary>
     private void DrawPlanFooter(bool terraced, int inheriting, float width)
     {
+        // Grouped so the buttons start under the divider when the footer sits in the card's side column.
+        ImGui.BeginGroup();
         ListingMarketView.Divider(width);
         var x = ImGui.GetCursorPosX();
         if (terraced)
@@ -694,13 +697,16 @@ internal sealed class ListingWorkspace
             registry.RegisterLastButton("quartermaster.listings.plan.terracing.flat", "Make the plan default Flat", true,
                 () => session.SetDefaultTerrace(null), "Set flat");
         }
-        if (inheriting <= 0) return;
-        var label = ApplyLabel(inheriting);
-        if (terraced) ImGui.SameLine();
-        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), x + width - TerraceEditor.SmallButtonWidth(label)));
-        if (ImGui.SmallButton(label)) session.ApplyDefaultTerraceToInheriting();
-        registry.RegisterLastButton("quartermaster.listings.plan.terracing.apply", "Re-terrace every inheriting item at its current Floor",
-            true, () => session.ApplyDefaultTerraceToInheriting(), label);
+        if (inheriting > 0)
+        {
+            var label = ApplyLabel(inheriting);
+            if (terraced) ImGui.SameLine();
+            ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), x + width - TerraceEditor.SmallButtonWidth(label)));
+            if (ImGui.SmallButton(label)) session.ApplyDefaultTerraceToInheriting();
+            registry.RegisterLastButton("quartermaster.listings.plan.terracing.apply", "Re-terrace every inheriting item at its current Floor",
+                true, () => session.ApplyDefaultTerraceToInheriting(), label);
+        }
+        ImGui.EndGroup();
     }
 
     /// <summary>One sample item under the plan default: its name and Floor, then its staircase with prices in the info colour.</summary>
