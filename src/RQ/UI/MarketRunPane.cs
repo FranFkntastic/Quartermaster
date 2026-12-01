@@ -3,6 +3,7 @@ using Franthropy.Dalamud.UI.Inputs;
 using System.Globalization;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility;
 using Franthropy.Dalamud.AgentBridge;
 using Franthropy.Dalamud.UI.Layout;
 using Franthropy.Dalamud.UI.Windows;
@@ -176,7 +177,6 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         Update(runtime, session);
         StartAfterSave(runtime, session);
         DrawRunBar(runtime, session);
-        ImGui.Dummy(new Vector2(0, 6));
         DrawTable(runtime, session, draft, retainers, selectedRetainerId);
         DrawFooter();
     }
@@ -216,7 +216,6 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
     {
         var origin = ImGui.GetCursorScreenPos();
         var right = origin.X + ImGui.GetContentRegionAvail().X;
-        var height = BarHeight;
         // Another character's figures are its last observation: each character is evaluated afresh once logged in on it,
         // so only the logged-in character's own observations gate the start.
         var reason = executor is null ? "Market runs are unavailable." :
@@ -225,58 +224,77 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
             session.IsDirty && session.Issues(runtime).Count > 0 ? "The Listing Plan has problems to fix before it can be saved." :
             !(multi is null ? MarketRunExecutor.HasWork(run, reorganizeRetainers) : multiHasWork) ? "Nothing to do." :
             !(MultiCharacterRuns?.CanStart ?? executor.CanStart) ? "Automation busy." : null;
+        var s = ImGuiHelpers.GlobalScale;
+        var gap = 14 * s;
         ImGui.BeginDisabled(reason is not null || startAfterSave is not null);
-        if (UiLayout.PrimaryButton("Start run##RQMarketRunStart", new Vector2(ImGui.CalcTextSize("Start run").X + 40, height)))
+        if (UiLayout.PrimaryButton("Start run##RQMarketRunStart", new Vector2(ImGui.CalcTextSize("Start run").X + (28 * s), 0)))
             Start(runtime, session);
         ImGui.EndDisabled();
         if (reason is not null && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(reason);
 
-        ImGui.SameLine(0, 16);
+        ImGui.SameLine(0, gap);
         DrawStat(ToList(out var listTooltip), "to list", QuartermasterPalette.Run, listTooltip);
         if (multi is { SupplyTransfers.Count: > 0 })
         {
-            ImGui.SameLine(0, 22);
+            ImGui.SameLine(0, gap);
             DrawStat(run.IsComplete ? multi.SupplyTransfers.Sum(t => (long)t.Quantity).ToString("N0") : "—", "via courier",
                 QuartermasterPalette.Courier, CourierTooltip());
         }
-        ImGui.SameLine(0, 22);
+        ImGui.SameLine(0, gap);
         DrawStat(stowKnown && run.IsComplete ? run.StowUnits.ToString("N0") : "—", "to stow", QuartermasterPalette.Green, null);
-        ImGui.SameLine(0, 22);
+        ImGui.SameLine(0, gap);
         DrawStat(run.IsComplete ? run.CraftQueue.Sum(l => (long)l.Quantity).ToString("N0") : "—", "to craft",
             QuartermasterPalette.Amber, null);
         if (reorganizeRetainers && stowKnown && run.MoveUnits > 0)
         {
-            ImGui.SameLine(0, 22);
+            ImGui.SameLine(0, gap);
             DrawStat(run.MoveUnits.ToString("N0"), "to move", QuartermasterPalette.Info, null);
         }
         var statsRight = ImGui.GetItemRectMax().X;
 
-        // Last run sits above Reorganize retainers at the right edge; both drop below the bar when narrow.
+        // One frame-height row: Start run, the counts, Last run, then Reorganize retainers at the right edge. What
+        // doesn't fit wraps below so the table still starts on a clean line.
         var (link, linkTooltip) = LastRun(runtime);
         var linkWidth = link is null ? 0 : ImGui.CalcTextSize("Last run ").X + ImGui.CalcTextSize(link).X;
         const string checkLabel = "Reorganize retainers";
         var checkWidth = ImGui.GetFrameHeight() + ImGui.GetStyle().ItemInnerSpacing.X + ImGui.CalcTextSize(checkLabel).X;
-        var sideWidth = Math.Max(linkWidth, checkWidth);
-        if (right - statsRight >= sideWidth + 16)
+        var spacing = ImGui.GetStyle().ItemSpacing.Y;
+        var textOffset = ImGui.GetStyle().FramePadding.Y;
+        var below = origin.Y + ImGui.GetFrameHeight() + spacing;
+        if (right - statsRight >= checkWidth + gap)
         {
-            if (link is not null)
-                DrawLastRun(link, linkTooltip, new Vector2(right - linkWidth, origin.Y + 2));
-            ImGui.SetCursorScreenPos(new Vector2(right - checkWidth, origin.Y + height - ImGui.GetFrameHeight()));
-            DrawReorganize();
-            ImGui.SetCursorScreenPos(new Vector2(origin.X, origin.Y + height + ImGui.GetStyle().ItemSpacing.Y));
-        }
-        else
-        {
-            ImGui.SetCursorScreenPos(new Vector2(origin.X, origin.Y + height + ImGui.GetStyle().ItemSpacing.Y));
+            ImGui.SetCursorScreenPos(new Vector2(right - checkWidth, origin.Y));
             DrawReorganize();
             if (link is not null)
             {
-                var y = ImGui.GetItemRectMin().Y + ((ImGui.GetFrameHeight() - ImGui.GetTextLineHeight()) / 2);
-                var x = Math.Max(ImGui.GetItemRectMax().X + 12, right - linkWidth);
-                if (x + linkWidth <= right) DrawLastRun(link, linkTooltip, new Vector2(x, y));
-                else DrawLastRun(link, linkTooltip, new Vector2(origin.X, ImGui.GetItemRectMax().Y + ImGui.GetStyle().ItemSpacing.Y));
+                if (right - checkWidth - statsRight >= linkWidth + (2 * gap))
+                    DrawLastRun(link, linkTooltip, new Vector2(right - checkWidth - gap - linkWidth, origin.Y + textOffset));
+                else
+                {
+                    DrawLastRun(link, linkTooltip, new Vector2(origin.X, below));
+                    below += ImGui.GetTextLineHeight() + spacing;
+                }
             }
         }
+        else
+        {
+            ImGui.SetCursorScreenPos(new Vector2(origin.X, below));
+            DrawReorganize();
+            var checkTop = below;
+            below += ImGui.GetFrameHeight() + spacing;
+            if (link is not null)
+            {
+                var x = Math.Max(ImGui.GetItemRectMax().X + gap, right - linkWidth);
+                if (x + linkWidth <= right) DrawLastRun(link, linkTooltip, new Vector2(x, checkTop + textOffset));
+                else
+                {
+                    DrawLastRun(link, linkTooltip, new Vector2(origin.X, below));
+                    below += ImGui.GetTextLineHeight() + spacing;
+                }
+            }
+        }
+        // Lands the cursor exactly on the next row's top, level with the retainer list beside this pane.
+        ImGui.SetCursorScreenPos(new Vector2(origin.X, below - spacing));
         ImGui.Dummy(Vector2.Zero);
     }
 
@@ -328,15 +346,18 @@ internal sealed class MarketRunPane(Func<uint, uint?> resolveWorkshopProject, st
         return lines.Count == 0 ? null : string.Join("\n", lines);
     }
 
+    /// <summary>An inline count: the number slightly larger in <paramref name="color"/>, then its dim label, sharing a baseline.</summary>
     private static void DrawStat(string value, string label, Vector4 color, string? tooltip)
     {
+        var top = ImGui.GetCursorPosY() + ImGui.GetStyle().FramePadding.Y;
+        var line = ImGui.GetTextLineHeight();
         ImGui.BeginGroup();
-        var top = ImGui.GetCursorPosY();
-        ImGui.SetCursorPosY(top + 2);
-        ImGui.SetWindowFontScale(1.45f);
+        ImGui.SetWindowFontScale(1.15f);
+        ImGui.SetCursorPosY(top + ((line - ImGui.GetTextLineHeight()) * .8f));
         ImGui.TextColored(color, value);
         ImGui.SetWindowFontScale(1f);
-        ImGui.SetCursorPosY(top + BarHeight - ImGui.GetTextLineHeight() - 2);
+        ImGui.SameLine(0, 4 * ImGuiHelpers.GlobalScale);
+        ImGui.SetCursorPosY(top);
         ImGui.TextDisabled(label);
         ImGui.EndGroup();
         if (tooltip is not null && ImGui.IsItemHovered()) ImGui.SetTooltip(tooltip);
