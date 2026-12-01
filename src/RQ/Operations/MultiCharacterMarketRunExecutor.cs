@@ -484,8 +484,7 @@ public sealed class MultiCharacterMarketRunExecutor
         var startGate = courier.StartGate(snapshot, courierPlan);
         if (!startGate.CanStart)
         {
-            var refused = string.Join("; ", courierPlan.Refusals.Select(r =>
-                $"{r.Name}: {r.Code}{(r.Source is null && r.Destination is null ? "" : $" ({r.Source ?? "?"} → {r.Destination ?? "?"})")}"));
+            var refused = courier.RefusalSummary(snapshot, courierPlan.Refusals);
             throw Supply(record, "Refused", "Refused", startGate.Status is { Length: > 0 } status
                 ? refused.Length == 0 ? status : $"{status}. {refused}"
                 : refused.Length == 0 ? "The courier cannot start this supply leg." : refused);

@@ -19,7 +19,7 @@ internal sealed class CourierRunPane(CourierSession courier, AgentBridgeUiReview
 
     public void Draw(QuartermasterRuntimeSnapshot runtime)
     {
-        var drew = DrawOwner(runtime.State.Courier.Carrier?.CharacterName);
+        var drew = DrawOwner(runtime);
         drew |= DrawCarrier();
         if (courier.Error is { Length: > 0 } error)
         {
@@ -30,8 +30,9 @@ internal sealed class CourierRunPane(CourierSession courier, AgentBridgeUiReview
             ImGui.Separator();
     }
 
-    private bool DrawOwner(string? carrier)
+    private bool DrawOwner(QuartermasterRuntimeSnapshot runtime)
     {
+        var carrier = runtime.State.Courier.Carrier?.CharacterName;
         var run = courier.Run;
         if (courier.IsActive)
         {
@@ -48,7 +49,7 @@ internal sealed class CourierRunPane(CourierSession courier, AgentBridgeUiReview
             DrawLines(run);
             return true;
         }
-        DrawLastOutcome(run, carrier);
+        DrawLastOutcome(runtime, run, carrier);
         if (run.CanClear)
             DrawClear(run, true);
         return true;
@@ -156,7 +157,7 @@ internal sealed class CourierRunPane(CourierSession courier, AgentBridgeUiReview
     }
 
     /// <summary>The finished run's outcome; the line counts sit in the tooltip.</summary>
-    private static void DrawLastOutcome(CourierSnapshot run, string? carrier)
+    private void DrawLastOutcome(QuartermasterRuntimeSnapshot runtime, CourierSnapshot run, string? carrier)
     {
         ImGui.AlignTextToFramePadding();
         ImGui.TextDisabled("Last courier run");
@@ -170,7 +171,7 @@ internal sealed class CourierRunPane(CourierSession courier, AgentBridgeUiReview
             return;
         var lines = run.Lines.Select(progress => $"{progress.Name}: {progress.Moved:N0} moved" +
             (progress.Remaining > 0 ? $", {progress.Remaining:N0} left" : string.Empty));
-        var refusals = run.Refusals.Select(refusal => $"{refusal.Name}: {CourierSession.RefusalLabel(refusal.Code)}");
+        var refusals = run.Refusals.Select(refusal => courier.RefusalDetail(runtime, refusal));
         var text = string.Join("\n", lines.Concat(refusals));
         if(returnWarning)text=run.Detail+"\n"+text;
         if (text.Length > 0)
