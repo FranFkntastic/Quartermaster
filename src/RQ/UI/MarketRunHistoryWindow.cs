@@ -13,6 +13,7 @@ internal sealed class MarketRunHistoryWindow(MarketRunHistoryStore history, Func
     private OwnerScope? owner;
     private long revision = -1;
     private IReadOnlyList<MarketRunRecord> records = [];
+    private IReadOnlyList<MarketRunRecord> entries = [];
     private string? error;
     private Guid? selected;
     private int page;
@@ -25,13 +26,13 @@ internal sealed class MarketRunHistoryWindow(MarketRunHistoryStore history, Func
     {
         if (owner != scope)
         {
-            owner = scope; revision = -1; records = []; selected = null; page = outputPage = 0;
+            owner = scope; revision = -1; records = entries = []; selected = null; page = outputPage = 0;
         }
         if (revision != history.Revision)
         {
             // Capture before reading: a concurrent final write must invalidate this snapshot.
             var requestedRevision = history.Revision;
-            try { records = history.Read(scope); revision = requestedRevision; error = null; }
+            try { records = history.Read(scope); entries = Entries(records); revision = requestedRevision; error = null; }
             catch (Exception ex) { revision = requestedRevision; error = $"Could not read market run history: {ex.Message}"; }
         }
         return records.FirstOrDefault();
@@ -52,21 +53,21 @@ internal sealed class MarketRunHistoryWindow(MarketRunHistoryStore history, Func
             ImGui.TextWrapped(error);
             if (ImGui.SmallButton("Retry reading history")) revision = -1;
         }
-        if (records.Count == 0) { ImGui.TextDisabled("No recorded market runs for this character."); return; }
+        if (entries.Count == 0) { ImGui.TextDisabled("No recorded market runs for this character."); return; }
         const int pageSize = 20;
-        page = Math.Clamp(page, 0, (records.Count - 1) / pageSize);
+        page = Math.Clamp(page, 0, (entries.Count - 1) / pageSize);
         ImGui.BeginDisabled(page == 0);
         if (ImGui.SmallButton("Newer runs")) page--;
         ImGui.EndDisabled(); ImGui.SameLine();
-        ImGui.BeginDisabled((page + 1) * pageSize >= records.Count);
+        ImGui.BeginDisabled((page + 1) * pageSize >= entries.Count);
         if (ImGui.SmallButton("Older runs")) page++;
         ImGui.EndDisabled();
         if (ImGui.BeginChild("runs", new Vector2(0, 150), true))
-            foreach (var record in records.Skip(page * pageSize).Take(pageSize))
-                if (ImGui.Selectable($"{Time(record.StartedAtUtc)} · {record.State}###run:{record.Id}", selected == record.Id))
+            foreach (var record in entries.Skip(page * pageSize).Take(pageSize))
+                if (ImGui.Selectable($"{Time(record.StartedAtUtc)} · {record.State}{(record.CourierRun is null ? string.Empty : " · listed on arrival")}###run:{record.Id}", selected == record.Id))
                 { selected = record.Id; outputPage = 0; }
         ImGui.EndChild();
-        var result = records.FirstOrDefault(r => r.Id == selected) ?? records[0];
+        var result = entries.FirstOrDefault(r => r.Id == selected) ?? entries[0];
         ImGui.TextWrapped($"Started: {Time(result.StartedAtUtc)} · Finished: {Time(result.FinishedAtUtc)}");
         ImGui.TextWrapped($"{result.State}: {result.Reason}");
         ImGui.TextWrapped(Summary(result));
@@ -87,6 +88,39 @@ internal sealed class MarketRunHistoryWindow(MarketRunHistoryStore history, Func
         if (ImGui.BeginChild("output", Vector2.Zero, true))
             foreach (var line in lines.Skip(outputPage * outputSize).Take(outputSize)) ImGui.TextWrapped(line);
         ImGui.EndChild();
+    }
+
+    /// <summary>
+    /// The history as shown: one entry per market run, and one for all of a courier run's list-on-arrival passes on
+    /// this character (<see cref="MarketRunRecord.CourierRun"/>), placed at its newest pass. <paramref name="records"/>
+    /// is newest first.
+    /// </summary>
+    internal static IReadOnlyList<MarketRunRecord> Entries(IReadOnlyList<MarketRunRecord> records)
+    {
+        var entries = new List<MarketRunRecord>();
+        var grouped = new HashSet<Guid>();
+        foreach (var record in records)
+        {
+            if (record.CourierRun is not { } courier) { entries.Add(record); continue; }
+            if (!grouped.Add(courier)) continue;
+            var passes = records.Where(r => r.CourierRun == courier).Reverse().ToArray();
+            entries.Add(passes.Length == 1 ? record : new MarketRunRecord
+            {
+                // The newest pass names the entry and its end state; the passes' receipts read in the order they ran.
+                Id = record.Id, CourierRun = courier, PlanId = record.PlanId, PlanRevision = record.PlanRevision, Owner = record.Owner,
+                Assignments = record.Assignments, StartedAtUtc = passes[0].StartedAtUtc, FinishedAtUtc = record.FinishedAtUtc,
+                State = record.State, Reason = record.Reason, StillShort = record.StillShort,
+                ListingSummaryComplete = record.ListingSummaryComplete,
+                Mutations = [.. passes.SelectMany(p => p.Mutations)],
+                Results = [.. passes.SelectMany((p, index) => p.Results.Prepend($"Pass {index + 1} of {passes.Length} · {Time(p.StartedAtUtc)} · {p.State}{(p.Reason.Length == 0 ? string.Empty : $": {p.Reason}")}"))],
+                NeedsCheck = [.. passes.SelectMany(p => p.NeedsCheck).Distinct()],
+                NeedsCheckNames = passes.SelectMany(p => p.NeedsCheckNames).GroupBy(n => n.Key).ToDictionary(g => g.Key, g => g.Last().Value),
+                NoSlot = passes.Sum(p => p.NoSlot), NoInventorySpace = passes.Sum(p => p.NoInventorySpace),
+                GatherBlockedUnits = passes.Sum(p => p.GatherBlockedUnits), SplitStacks = passes.Sum(p => p.SplitStacks),
+                TargetUnavailableListings = passes.Sum(p => p.TargetUnavailableListings), ListingsNotMade = passes.Sum(p => p.ListingsNotMade),
+            });
+        }
+        return entries;
     }
 
     internal static string Time(DateTime? time) => time is { } value ? $"{value.ToUniversalTime():yyyy-MM-dd HH:mm:ss} UTC" : "Unknown (not recorded)";

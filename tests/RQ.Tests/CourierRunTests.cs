@@ -203,6 +203,98 @@ public sealed class CourierRunTests : IDisposable
     (ulong Character, ulong Retainer, int Units)[] Stowed() =>
         [.. owner.Retainers!.Where(x => x.Value != 0).Select(x => (x.Key.Item1.LocalContentId!.Value, x.Key.Item2, x.Value)).OrderBy(x => x)];
 
+    // Supply the destination lists on arrival comes in bag-sized hand-ins, each listed before the next. A stop in the
+    // middle of a listing pass, with both processes then restarting from their journals, leaves real items in three
+    // places at once: part of a batch on the board, the rest of it in the destination's bags, the remainder with the
+    // carrier. A resume that repeats a hand-in duplicates a cross-account trade, one that lists past the plan's count
+    // sells stock the plan keeps, and one that skips the pass strands the batch in the bags the next hand-in needs;
+    // none of it shows in the UI, and the journals alone cannot say which happened.
+    [Fact]
+    public async Task ListOnArrivalStoppedMidPassResumesWithoutRepeatingAHandInOrOverListing()
+    {
+        var supply = Move(source, 11, destination, null);
+        // Three bag slots, one kept free for the listing pass: the twelve units (four stacks) cannot arrive in one hand-in.
+        owner.Capacity[destination] = 3;
+        var board = new Board(owner, 12) { StopAfter = 3 };
+        var built = CourierPlanner.Build(plan, [supply],
+            [Place(source, null, 0), Place(source, 11, 12, 0), Place(destination, null, 0, 3)],
+            new(carrier, 4, [new(Ore, false, 10)]), cfg, Meta, listOnArrival: [new(supply.Id, destination, 12)]);
+        Assert.Empty(built.Refusals);
+        Assert.Equal(12, built.Trips.SelectMany(trip => trip.Manifest).Where(built.ListsOnArrival).Sum(shipment => shipment.Units));
+        engine.Listing = board;
+
+        var paused = await engine.StartAsync(built, cfg);
+        Assert.True(paused is { State: "Interrupted", CanResume: true }, paused.State + " " + paused.Code + ":" + paused.Detail);
+        // One hand-in of two stacks landed and half of it is on the board; what the run holds is the carrier's ledger exactly.
+        var ledger = new CourierStore<CarrierLedger>(Path.Combine(dir, "courier-custody.json"));
+        Assert.Equal((1, 3), (owner.Receives, owner.Quantities[destination]));
+        Assert.Equal((6, 6, 16), (engine.Journal().Custody.Sum(x => x.Units), ledger.Load().Units.Sum(x => x.Units), mule.Units));
+
+        follower.Dispose(); follower = Follower(); engine = Conductor(); engine.Listing = board;
+        var done = await engine.StartAsync(built, cfg);
+        Assert.True(done.State == "Completed", done.Code + ":" + done.Detail);
+        // Each hand-in was traded once, the interrupted pass ran again for its batch, and nothing is left in the bags.
+        Assert.Equal((2, 2), (owner.Receives, mule.Sends));
+        Assert.Equal((0, 10), (owner.Quantities[destination], mule.Units));
+        Assert.Equal([destination, destination, destination], board.Listers);
+        Assert.Equal(12, Assert.Single(done.Lines).Moved);
+        Assert.Empty(engine.Journal().Custody); Assert.Empty(ledger.Load().Units);
+    }
+    // Same family, the other place a listing pass is scheduled: a hand-in carrying both a storage-home stack and a
+    // list-on-arrival stack, whose deposit stops after one unit, with the owner then restarting from its journal. The
+    // resume settles the deposit from the journal and the bags instead of replaying it, and that settlement is what
+    // schedules the listing pass. A pass skipped there leaves the delivered stack in the bags unlisted with the run
+    // reporting Completed; one scheduled ahead of the unfinished deposit, or twice, puts storage units on the board.
+    // Either way real items end up somewhere the plan never sent them, with nothing in the UI to say so.
+    [Fact]
+    public async Task ListOnArrivalAfterAnUnfinishedDepositResumesToOnePassBehindTheRemainder()
+    {
+        TargetPlanItem home = Move(source, 11, destination, 22), supply = Move(source, 12, destination, null);
+        owner.Retainers = new() { [(source, 11)] = 3, [(source, 12)] = 3 };
+        var board = new Board(owner, 3);
+        var built = CourierPlanner.Build(plan, [home, supply],
+            [Place(source, null, 0), Place(source, 11, 3, 0), Place(source, 12, 3, 0), Place(destination, null, 0), Place(destination, 22, 0)],
+            new(carrier, 4, [new(Ore, false, 10)]), cfg, Meta, listOnArrival: [new(supply.Id, destination, 3)]);
+        Assert.Empty(built.Refusals);
+        engine.Listing = board;
+        owner.FailPlacement = true;
+
+        var stopped = await engine.StartAsync(built, cfg);
+        Assert.True(stopped is { CanResume: true } && stopped.State != "Completed", stopped.State + " " + stopped.Code + ":" + stopped.Detail);
+        // One storage unit is stowed; the rest of the hand-in is in the bags and nothing has been listed yet.
+        Assert.Equal((1, 5), (owner.Deposited, owner.Quantities[destination]));
+        Assert.Empty(board.Listers);
+
+        engine = Conductor(); engine.Listing = board;
+        var done = await engine.StartAsync(built, cfg);
+        Assert.True(done.State == "Completed", done.Code + ":" + done.Detail);
+        // The storage stack is whole in its retainer, the listed stack left the bags in a single pass, traded once.
+        Assert.Equal([(destination.LocalContentId!.Value, 22ul, 3)], Stowed());
+        Assert.Equal((1, 3, 0), (owner.Receives, owner.Deposited, owner.Quantities[destination]));
+        Assert.Equal([destination], board.Listers);
+        Assert.Empty(engine.Journal().Custody);
+    }
+    /// <summary>
+    /// The destination's market board for the fixture item: a level-triggered pass, as the real one is, that lists what
+    /// the bags hold up to the plan's count. <see cref="StopAfter"/> ends one pass as a stop after that many units.
+    /// </summary>
+    sealed class Board(Client client, int target) : ICourierListingPort
+    {
+        public int Listed; public int? StopAfter;
+        public readonly List<OwnerScope> Listers = [];
+        public int BudgetSeconds(CourierPlan plan, OwnerScope destination, ImmutableArray<Shipment> batch) => 60;
+        public Task<Result<CourierListed>> ListAsync(Guid run, CourierPlan plan, InventoryView bags, ImmutableArray<Shipment> batch, IDisposable lease,
+            Func<bool> mayContinue, Deadline deadline)
+        {
+            Listers.Add(client.Who);
+            var units = Math.Min(Math.Min(client.Units, target - Listed), StopAfter ?? int.MaxValue);
+            client.Quantities[client.Who] = client.Units - units; Listed += units;
+            if (StopAfter is null) return Task.FromResult(Result<CourierListed>.Ok(new(Listed >= target)));
+            StopAfter = null;
+            return Task.FromResult(new Result<CourierListed>(CourierOutcome.Cancelled, "StopRequested", "Stopped mid-pass."));
+        }
+    }
+
     // One trip relays through four characters: A gives to B and C; B receives, gives to D and takes a retainer stack
     // into its bags in the same visit. The run stops mid-visit at B while the carrier holds C's and D's cargo beside
     // its own, then both processes restart from the journals as they were on disk. Replaying a trade or a retrieval

@@ -351,6 +351,21 @@ public sealed record Refusal(Guid Line, string Name, string Code, string? Source
 /// </summary>
 public sealed record CourierConsolidation(OwnerScope Destination, Guid Line, uint Item, string Name,
     ItemQualityPolicy Quality, ulong Retainer, int StackSize);
+/// <summary>
+/// Marks one courier line's cross-character, bag-bound deliveries to <see cref="Destination"/> as listed on arrival: the
+/// destination is about to put those units on the market board, so they are never given a storage home. The conductor
+/// hands them into the bags in batches that fit the free slots and runs a listing pass after each batch
+/// (<see cref="CourierPhase.List"/>) before the next hand-in, so the whole share never has to fit the bags at once and
+/// the planner reserves no bag room for it. Every other shipment of a plan is home-bound: it rests where its
+/// <see cref="Shipment.To"/> says (a retainer, or the bags when null).
+/// </summary>
+/// <param name="Line">The courier line (<see cref="Shipment.Line"/>) whose deliveries are listed on arrival.</param>
+/// <param name="Destination">The character that receives and lists them.</param>
+/// <param name="Units">The units of the line planned to be listed by <paramref name="Destination"/>.</param>
+/// <param name="Retainer">Set when only this retainer's listings are restocked; otherwise every listing of the
+/// character's part of the listing plan may take the units.</param>
+public sealed record CourierListOnArrival(Guid Line, OwnerScope Destination, int Units,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ulong? Retainer = null);
 /// <param name="ReturnDestinationHome">After the last deposit, a destination left off its home world (at a bridge) returns home.</param>
 /// <param name="RequestId">The IPC request that submitted this plan, its idempotency key; null for plans started in the UI.</param>
 public sealed record CourierPlan(Guid PlanId, long Revision, ImmutableArray<CourierTrip> Trips, ImmutableArray<Refusal> Refusals,
@@ -366,6 +381,33 @@ public sealed record CourierPlan(Guid PlanId, long Revision, ImmutableArray<Cour
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? RequestHash { get; init; }
+
+    /// <summary>
+    /// The deliveries the destination lists on the market board as they arrive (see <see cref="CourierListOnArrival"/>).
+    /// A shipment is list-on-arrival when <see cref="ListsOnArrival(Shipment)"/> says so; every other shipment is
+    /// home-bound and rests in the container its <see cref="Shipment.To"/> names. The marker lives here, not on
+    /// <see cref="Shipment"/>: shipments are compared whole against the carrier's ledger, which an older carrier build
+    /// would return without it. Absent in journals written before list-on-arrival, which read as none.
+    /// </summary>
+    public ImmutableArray<CourierListOnArrival> ListOnArrival { get; init; } = [];
+
+    /// <summary>
+    /// Units the plan leaves with their source because no storage home had room for them. Each entry says how many
+    /// (<see cref="Refusal.Units"/>), who keeps them (<see cref="Refusal.Source"/>) and the home that could not take
+    /// them (<see cref="Refusal.To"/>). Unlike <see cref="Refusals"/> these never block the run; they are reported.
+    /// Absent in journals written before list-on-arrival, which read as none.
+    /// </summary>
+    public ImmutableArray<Refusal> Unplaced { get; init; } = [];
+
+    /// <summary>
+    /// Whether <paramref name="shipment"/> is listed on arrival: a cross-character delivery into the bags of a
+    /// destination its line is marked for in <see cref="ListOnArrival"/>. False for every home-bound shipment.
+    /// </summary>
+    public bool ListsOnArrival(Shipment shipment) => !ListOnArrival.IsDefaultOrEmpty && ListsOnArrival(ListOnArrival, shipment);
+
+    internal static bool ListsOnArrival(IReadOnlyCollection<CourierListOnArrival>? marks, Shipment shipment) =>
+        marks is { Count: > 0 } && shipment.To == null && !shipment.IsGil && !CourierPlanner.Exact(shipment.Source, shipment.Destination)
+        && marks.Any(mark => mark.Line == shipment.Line && CourierPlanner.Exact(mark.Destination, shipment.Destination));
 }
 
 public static class CourierPlanner
@@ -428,9 +470,12 @@ public static class CourierPlanner
     // Each line's moves come from its distribution (see CourierDistribution); the first refusal of any
     // of a line's moves refuses the whole line, so a line runs every move it solved or none of them.
     // currentOwner, when known, is the character logged in now: the run starts there whenever it has work ready.
+    // listOnArrival marks deliveries the destination lists as they arrive (CourierListOnArrival): they claim no
+    // destination bag room, because each hand-in batch is listed before the next.
     public static CourierPlan Build(StowagePlan plan, IEnumerable<TargetPlanItem> rules,
         IReadOnlyList<CourierLocation> locations, InventoryView? carrier, CourierSettings settings,
-        Func<uint, ItemMetadata> metadata, int? testSlotCap = null, Func<uint, uint>? worldRegion = null, OwnerScope? currentOwner = null)
+        Func<uint, ItemMetadata> metadata, int? testSlotCap = null, Func<uint, uint>? worldRegion = null, OwnerScope? currentOwner = null,
+        IReadOnlyCollection<CourierListOnArrival>? listOnArrival = null)
     {
         var refusals = ImmutableArray.CreateBuilder<Refusal>();
         var uniqueDestinations = new HashSet<(ulong?, uint)>();
@@ -513,6 +558,9 @@ public static class CourierPlanner
                 Save(destKey);
                 var group = Group(src, dst);
                 var remaining = flow.Units;
+                // Listed on arrival: the batches pass through the bags and leave for the board, so the delivery
+                // neither needs nor claims room there (the group check below still wants one free slot).
+                var listed = !local && to.Retainer == null && listOnArrival?.Any(mark => mark.Line == r.Id && Exact(mark.Destination, dst)) == true;
                 foreach (var hq in new[] { false, true })
                 {
                     if (remaining == 0 || (r.Quality != ItemQualityPolicy.Any && hq != (r.Quality == ItemQualityPolicy.HqOnly))) continue;
@@ -522,16 +570,16 @@ public static class CourierPlanner
                     if (units == 0) continue;
                     var dest = stock[destKey];
                     var partial = dest.Where(s => s.ItemId == r.ItemId && s.Hq == hq && s.Units > 0).Sum(s => (size - s.Units % size) % size);
-                    if (partial + (long)Math.Max(0, space[destKey]) * size < units)
+                    if (!listed && partial + (long)Math.Max(0, space[destKey]) * size < units)
                     {
                         code = "DestinationFull";
                         (refusedUnits, freeSlots, freeObserved) = (units, Math.Max(0, space[destKey]), observedSpace.GetValueOrDefault(destKey));
                         slotsNeeded = (int)Math.Min(int.MaxValue, (Math.Max(0L, (long)units - partial) + size - 1) / size);
                         break;
                     }
-                    space[destKey] -= (int)((Math.Max(0L, (long)units - partial) + size - 1) / size);
+                    if (!listed) space[destKey] -= (int)((Math.Max(0L, (long)units - partial) + size - 1) / size);
                     // Preserve physical stack boundaries when consuming partial-stack room.
-                    var add = units;
+                    var add = listed ? 0 : units;
                     for (var i = 0; i < dest.Count && add > 0; i++)
                         if (dest[i].ItemId == r.ItemId && dest[i].Hq == hq && dest[i].Units > 0)
                         {
@@ -607,7 +655,8 @@ public static class CourierPlanner
         var preLive = groups.SelectMany(g => g.Stacks).Where(s => !preRefused.Contains(s.Line)).ToList();
         foreach (var who in preLive.Select(s => s.Destination).DistinctBy(c => c.LocalContentId))
         {
-            var inboundToBags = preLive.Where(s => !s.IsGil && !Exact(s.Source, s.Destination) && Exact(s.Destination, who) && s.To == null).ToList();
+            var inboundToBags = preLive.Where(s => !s.IsGil && !Exact(s.Source, s.Destination) && Exact(s.Destination, who) && s.To == null
+                && !CourierPlan.ListsOnArrival(listOnArrival, s)).ToList();
             if (inboundToBags.Count == 0) continue;
             var bags = Bags(who);
             var free = bags?.FreeSlots ?? 0;
@@ -632,7 +681,10 @@ public static class CourierPlanner
         var live = groups.SelectMany(g => g.Stacks).Where(s => !refused.Contains(s.Line)).ToList();
         var unique = live.Select(s => s.Item).Distinct().Where(item => item != GilItemId && metadata(item).IsUnique == true).ToHashSet();
         var trips = Schedule(live, carrier, carrierFree, unique, who => settings.Bells[who.LocalContentId ?? 0], currentOwner);
-        return new(plan.Id, plan.Revision, [.. trips], refusals.ToImmutable());
+        return new(plan.Id, plan.Revision, [.. trips], refusals.ToImmutable())
+        {
+            ListOnArrival = [.. (listOnArrival ?? []).Where(mark => !refused.Contains(mark.Line))],
+        };
     }
 
     /// <summary>

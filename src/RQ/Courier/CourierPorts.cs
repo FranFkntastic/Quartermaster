@@ -146,6 +146,39 @@ public interface IInventoryObservationPort
 {
     Task<Result<InventoryView>> ObserveAsync(Deadline deadline);
 }
+/// <summary>
+/// Lists a hand-in batch the plan marks list-on-arrival (<see cref="CourierPlan.ListsOnArrival(Shipment)"/>) on the
+/// market board, from the logged-in destination's bags, before the courier hands in the next batch
+/// (<see cref="CourierPhase.List"/>). The pass is level-triggered against the Listing Plan the courier plan was built
+/// from: it posts only that plan's listings up to their counts, so running it again after an interruption lists
+/// nothing twice. It lists from the bags alone, reads the Listing Plan as it stands now (an edit made during the run
+/// applies to the next pass) and never touches custody. Succeeded means the pass ended clean, whatever it listed: the
+/// conductor measures the units that left the bags itself and reads <see cref="CourierListed"/> for why the rest did
+/// not. Failed means it stopped (a post the game refused, a market-board lockout included) and must not be retried
+/// blindly; Cancelled means the run's own stop ended it.
+/// </summary>
+public interface ICourierListingPort
+{
+    /// <summary>
+    /// How long a pass over <paramref name="batch"/> may take: the walk to the summoning bell and the session's end,
+    /// then every retainer the batch's items list on and every listing they can fill.
+    /// </summary>
+    int BudgetSeconds(CourierPlan plan, OwnerScope destination, ImmutableArray<Shipment> batch);
+    /// <param name="run">The courier run, recorded on the pass so its passes read as one entry in Market run history.</param>
+    /// <param name="plan">The running courier plan; its id is the Listing Plan's.</param>
+    /// <param name="bags">The destination's bags as the conductor just observed them, the batch included.</param>
+    /// <param name="batch">The delivered list-on-arrival shipments to list.</param>
+    /// <param name="lease">The conductor's automation lease, which the pass runs under.</param>
+    /// <param name="mayContinue">False once the run is stopping: the pass ends at its next step.</param>
+    Task<Result<CourierListed>> ListAsync(Guid run, CourierPlan plan, InventoryView bags, ImmutableArray<Shipment> batch, IDisposable lease,
+        Func<bool> mayContinue, Deadline deadline);
+}
+/// <summary>How a list-on-arrival pass that ended clean left the batch's items (<see cref="ICourierListingPort"/>).</summary>
+/// <param name="Satisfied">The destination now holds every listing the Listing Plan asks of it for the batch's items:
+/// more of them handed in could only sit in its bags.</param>
+/// <param name="Limit">Null, or the limit that kept units of the batch off the board, naming its retainer or item
+/// (listing slots full, stacks smaller than one listing, a retainer that cannot be visited).</param>
+public sealed record CourierListed(bool Satisfied, string? Limit = null);
 
 /// <summary>
 /// A hand-off settled from both sides' bags: Moved and Rest split its batch; Outside lists changes either side made outside

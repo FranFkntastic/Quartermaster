@@ -285,7 +285,8 @@ public sealed class MultiCharacterMarketRunExecutor
                 if (need <= 0) break;
                 var quantity = Math.Min(need, transfer.Quantity);
                 need -= quantity;
-                transfers.Add(transfer with { Quantity = quantity, AboveReserveQuantity = Math.Min(quantity, transfer.AboveReserveQuantity) });
+                // Capped at the retainer's own listing need: every unit of it is listed on arrival.
+                transfers.Add(transfer with { Quantity = quantity, AboveReserveQuantity = Math.Min(quantity, transfer.AboveReserveQuantity), ListQuantity = quantity });
             }
         }
         return transfers;
@@ -472,12 +473,19 @@ public sealed class MultiCharacterMarketRunExecutor
         var settings = snapshot.State.Courier with { ReturnOwner = false };
         var carrier = courier.Link.Peers.FirstOrDefault(peer => CourierPlanner.Exact(peer.Character, settings.Carrier))?.Bags;
         var courierPlan = MultiCharacterSupplyCourier.Build(plan, transfers, courier.Locations(snapshot), carrier,
-            settings, metadata, courier.WorldRegion, snapshot.Owner);
+            settings, metadata, courier.WorldRegion, snapshot.Owner, snapshot.State.Placements, snapshot.Retainers, record.RetainerId);
+        // Reserve units no storage home has room for stay with their source: said in the summary, never a blocker.
+        var stayed = courierPlan.Unplaced.IsDefaultOrEmpty ? string.Empty : courier.UnplacedSummary(snapshot, courierPlan.Unplaced);
+        if (stayed.Length != 0)
+        {
+            Add(record, $"Not carried: {stayed}");
+            warning?.Invoke($"MultiCharacterRunSupplyUnplaced: run={record.Id:N} plan={record.PlanId:N} {stayed}");
+        }
         if (courierPlan.Trips.IsEmpty && courierPlan.Refusals.IsEmpty)
         {
             record.SupplyState = "NothingToMove";
-            record.SupplyDetail = "The observed containers hold none of the planned supply.";
-            Add(record, "Supply leg skipped: the observed containers hold none of the planned supply.");
+            record.SupplyDetail = stayed.Length != 0 ? $"Nothing carried: {stayed}" : "The observed containers hold none of the planned supply.";
+            Add(record, stayed.Length != 0 ? "Supply leg skipped: nothing else to carry." : "Supply leg skipped: the observed containers hold none of the planned supply.");
             Persist(record);
             return;
         }
@@ -489,6 +497,11 @@ public sealed class MultiCharacterMarketRunExecutor
                 ? refused.Length == 0 ? status : $"{status}. {refused}"
                 : refused.Length == 0 ? "The courier cannot start this supply leg." : refused);
         }
+        // Listing on arrival is a market run on each destination: one that cannot start is refused here, before anything
+        // is picked up, instead of failing the leg at its first hand-in.
+        if (!courierPlan.ListOnArrival.IsDefaultOrEmpty && (markets.PersistenceError ?? (markets.IsRunning ? "a market run is going"
+                : markets.Result?.RequiresAcknowledgement == true ? "the last market run needs review in Market first" : null)) is { } blocked)
+            throw Supply(record, "Refused", "Refused", $"The supply leg lists on arrival, and a market run cannot start: {blocked}.");
         var runId = Guid.NewGuid();
         record.CourierRun = runId;
         Status = $"Carrying supply: {courierPlan.Trips.Length} trip(s)";
@@ -517,8 +530,11 @@ public sealed class MultiCharacterMarketRunExecutor
                 $"{ended?.Code ?? "NoSnapshot"}: {ended?.Detail}{custody}");
         }
         record.SupplyState = "Completed";
-        record.SupplyDetail = string.Join(", ", ended.Lines.Select(line => $"{line.Name} × {line.Moved}"));
+        // An item is carried as several courier lines (its listed share, and one per storage home): summed per item.
+        record.SupplyDetail = string.Join(", ", ended.Lines.GroupBy(line => line.Name, StringComparer.Ordinal)
+            .Select(item => $"{item.Key} × {item.Sum(line => line.Moved)}"));
         Add(record, $"Supply leg completed: {record.SupplyDetail}");
+        if (stayed.Length != 0) record.SupplyDetail += $" · not carried: {stayed}";
         Persist(record);
     }
 
@@ -638,7 +654,7 @@ public sealed class MultiCharacterMarketRunExecutor
 
         // A single-retainer or single-character restock only lists: nothing is stowed or relocated.
         ItemPlacementRule[] placements = retainerId is null && !listOnly
-            ? PlacementCatalog.OwnerPlacements(snapshot.State, character).Select(PlacementCatalog.Copy).ToArray()
+            ? PlanOwnerPlacements(snapshot.State, plan.Owner, character)
             : [];
         var before = markets.Result;
         Status = $"Market run on {character.CharacterName}";
@@ -653,12 +669,45 @@ public sealed class MultiCharacterMarketRunExecutor
             throw new StopRunException("Stopped", outcome.Reason);
         }
         outcome.MarketRunId = result.Id;
-        outcome.Listed = result.Mutations.Count(m => m.Intent.Kind == "Post" && m.Outcome == MarketMutationOutcome.Committed);
-        outcome.Repriced = result.Mutations.Count(m => m.Intent.Kind == "Reprice" && m.Outcome == MarketMutationOutcome.Committed);
+        // On top of what this character listed as its supply arrived.
+        outcome.Listed += result.Mutations.Count(m => m.Intent.Kind == "Post" && m.Outcome == MarketMutationOutcome.Committed);
+        outcome.Repriced += result.Mutations.Count(m => m.Intent.Kind == "Reprice" && m.Outcome == MarketMutationOutcome.Committed);
         outcome.StillShort = result.StillShort;
         // An unconfirmed move keeps the run on this character, whatever state the run itself ended in.
         Finish(record, outcome, result.State == "Completed" && result.RequiresAcknowledgement ? "Stopped" : result.State,
             result.RequiresAcknowledgement && result.Reason.Length == 0 ? "A move needs a check in Market." : result.Reason);
+    }
+
+    /// <summary>
+    /// The placement rules <paramref name="character"/>'s market run stows by: the rules the Listing Plan's owner holds
+    /// (one ranked chain per plan item, homes on any character), handed over as that character's own so the run honors
+    /// the homes on its retainers. Homes on other characters stay the courier's. On the plan owner these are its rules.
+    /// </summary>
+    internal static ItemPlacementRule[] PlanOwnerPlacements(QuartermasterState state, OwnerScope planOwner, OwnerScope character) =>
+        PlacementCatalog.OwnerPlacements(state, planOwner).Select(rule =>
+        {
+            var copy = PlacementCatalog.Copy(rule);
+            if (!PlacementHome.SameCharacter(planOwner, character)) copy.Owner = character with { };
+            return copy;
+        }).ToArray();
+
+    /// <summary>
+    /// Counts a list-on-arrival pass of the running supply leg toward its character: the units the courier handed in
+    /// were listed by <paramref name="result"/> before the next hand-in, ahead of that character's own market run.
+    /// </summary>
+    internal void RecordArrivalListing(OwnerScope character, MarketRunRecord result)
+    {
+        if (!IsRunning || Result is not { State: "Running", Phase: MultiCharacterRunPhase.Supply } record ||
+            record.Characters.FirstOrDefault(c => ListingPlanCatalog.SameCharacter(c.Character, character)) is not { } outcome)
+            return;
+        var listed = result.Mutations.Count(m => m.Intent.Kind == "Post" && m.Outcome == MarketMutationOutcome.Committed);
+        outcome.Listed += listed;
+        outcome.Repriced += result.Mutations.Count(m => m.Intent.Kind == "Reprice" && m.Outcome == MarketMutationOutcome.Committed);
+        Status = $"Carrying supply · {outcome.CharacterName} listed {outcome.Listed} on arrival";
+        if (result.State != "Completed" || result.RequiresAcknowledgement)
+            Add(record, $"{outcome.CharacterName}: listing on arrival ended {result.State} after {listed} listing(s)" +
+                (result.Reason.Length == 0 ? string.Empty : $" · {result.Reason}"));
+        Persist(record);
     }
 
     private void Finish(MultiCharacterMarketRunRecord record, CharacterMarketRunOutcome outcome, string state, string reason)
@@ -776,26 +825,56 @@ public sealed class MultiCharacterMarketRunExecutor
 /// <see cref="CourierPlanner.Build"/>, so the courier retrieves retainer stock with its own Retrieve step and packs
 /// stacks (stack-size-1 sub parts included) into as many trips as the carrier's free slots need.
 /// <para>
-/// Each (item, quality) becomes one courier line of exact places: every source container it draws from is bounded to
-/// what it keeps (bags first, then retainers in observed order, until the source's planned units are covered) and each
-/// destination's bags are bounded to what they hold plus what they receive, so the line moves exactly the planned
-/// units and nothing outside the plan. A character that both gives and receives an item moves only the difference.
+/// Each (item, quality) is netted per character (one that both gives and receives moves only the difference), and
+/// what each receiver gets is split by where it ends up:
+/// </para>
+/// <list type="bullet">
+/// <item>Units it is about to list (<see cref="MultiCharacterSupplyTransfer.ListQuantity"/>) become one courier line
+/// into its bags, marked <see cref="CourierListOnArrival"/> on the plan (<see cref="CourierPlan.ListOnArrival"/>): the
+/// courier hands them in a bag-sized batch at a time and lists each batch before the next, so they need no bag room
+/// and no storage home.</item>
+/// <item>Its reserve share is routed over the item's ranked placement homes (<see cref="PlacementRouter"/>): the rule the
+/// Listing Plan's owner holds for the item, one chain per plan item with homes on any character. It becomes one courier
+/// line per home retainer, delivered by the courier's ordinary hand-in and deposit batches.</item>
+/// <item>Reserve units no home has room for are not planned at all: they stay with their source and are recorded in
+/// <see cref="CourierPlan.Unplaced"/>, which never blocks the run.</item>
+/// </list>
+/// <para>
+/// Every line is made of exact places: each source container it draws from is bounded to what it keeps (bags first,
+/// then retainers in observed order) and the receiving container to what it holds plus what it receives, so a line
+/// moves exactly its planned units and nothing outside the plan.
 /// </para>
 /// </summary>
 internal static class MultiCharacterSupplyCourier
 {
+    /// <param name="placements">The placement catalog. An item's homes are the rule owned by the Listing Plan's owner: one
+    /// ranked chain per plan item, whoever receives the units and whichever characters the homes are on.</param>
+    /// <param name="retainers">The observed retainer cache the homes' room is read from.</param>
+    /// <param name="listingRetainer">Set for a single-retainer restock: the arrivals are listed on that retainer only.</param>
     internal static CourierPlan Build(ListingPlan plan, IReadOnlyList<MultiCharacterSupplyTransfer> transfers,
         IReadOnlyList<CourierLocation> locations, InventoryView? carrier, CourierSettings settings,
-        Func<uint, ItemMetadata> metadata, Func<uint, uint>? worldRegion, OwnerScope owner)
+        Func<uint, ItemMetadata> metadata, Func<uint, uint>? worldRegion, OwnerScope owner,
+        IReadOnlyList<ItemPlacementRule>? placements = null, IReadOnlyDictionary<ulong, CachedRetainer>? retainers = null,
+        ulong? listingRetainer = null)
     {
         var stowage = new StowagePlan
         {
             IsEphemeral = true, Id = plan.Id, Revision = plan.Revision, Owner = owner with { }, Name = plan.Name,
         };
         var rules = new List<TargetPlanItem>();
+        var marks = new List<CourierListOnArrival>();
+        var unplaced = ImmutableArray.CreateBuilder<Refusal>();
+        // Home-bound lines by id: one the planner finds no room for leaves its units with the source, and the run goes on.
+        var homeLines = new Dictionary<Guid, (string Sources, OwnerScope Home, ulong Retainer, int Units)>();
+        var observed = retainers ?? new Dictionary<ulong, CachedRetainer>();
+        // One projection across every item, so reserve shares bound for the same retainer share its slots honestly.
+        var projected = new Dictionary<ulong, CachedRetainer>();
         foreach (var group in transfers.GroupBy(t => (t.ItemId, t.Quality)))
         {
             var (item, quality) = group.Key;
+            var name = group.First().ItemName;
+            var isHq = quality == ItemQualityPolicy.HqOnly;
+            var stackSize = CourierPlanner.StackSize(metadata(item)) ?? 1;
             var net = new List<(OwnerScope Character, int Units)>();
             void Move(OwnerScope who, int units)
             {
@@ -808,7 +887,8 @@ internal static class MultiCharacterSupplyCourier
                 Move(transfer.Destination, transfer.Quantity);
                 Move(transfer.Source, -transfer.Quantity);
             }
-            var entries = ImmutableArray.CreateBuilder<CourierPlace>();
+            // What each source container gives: bags first, then retainers, until the character's net units are covered.
+            var givers = new List<Giver>();
             foreach (var (who, units) in net.Where(entry => entry.Units < 0))
             {
                 var give = -units;
@@ -821,27 +901,111 @@ internal static class MultiCharacterSupplyCourier
                     if (give == 0) break;
                     var take = Math.Min(has, give);
                     give -= take;
-                    entries.Add(new(at.Character with { }, at.Retainer, has - take, has - take));
+                    givers.Add(new(at, has, take));
                 }
             }
+            // One courier line of exact places moving up to `units` from the givers, in order, into one container. Units
+            // a giver already holds in that very container are where they belong: they are settled without a move.
+            (TargetPlanItem? Rule, OwnerScope Receiver, int Moved, string Sources) Line(int units, OwnerScope to, ulong? retainer)
+            {
+                var target = locations.FirstOrDefault(at => at.Retainer == retainer && PlacementHome.SameCharacter(at.Character, to));
+                var receiver = target?.Character ?? to;
+                var entries = ImmutableArray.CreateBuilder<CourierPlace>();
+                var sources = new List<string>();
+                var moved = 0;
+                foreach (var giver in givers)
+                {
+                    if (units == 0) break;
+                    var take = Math.Min(giver.Left, units);
+                    if (take == 0) continue;
+                    giver.Left -= take;
+                    units -= take;
+                    if (ReferenceEquals(giver.At, target)) continue;
+                    // Bounded against what the container holds now: an earlier line's share of it is that line's own.
+                    entries.Add(new(giver.At.Character with { }, giver.At.Retainer, giver.Has - take, giver.Has - take));
+                    sources.Add(giver.At.Character.CharacterName);
+                    moved += take;
+                }
+                if (moved == 0) return (null, receiver, 0, string.Empty);
+                var has = target is null ? 0 : Count(target, item, quality);
+                // An unobserved container holds nothing to the planner, which refuses the line as DestinationUnknown.
+                entries.Add(new(receiver with { }, retainer, has + moved, has + moved));
+                var rule = new TargetPlanItem
+                {
+                    StowagePlanId = stowage.Id,
+                    ItemId = item,
+                    ItemName = name,
+                    Quality = quality,
+                    Courier = new CourierLine { Entries = entries.ToImmutable() },
+                };
+                rules.Add(rule);
+                return (rule, receiver, moved, string.Join(", ", sources.Distinct(StringComparer.OrdinalIgnoreCase)));
+            }
+
+            var stays = new List<(OwnerScope Receiver, PlacementRoute Route, IReadOnlyList<PlacementHome> Homes)>();
             foreach (var (who, units) in net.Where(entry => entry.Units > 0))
             {
-                var bags = locations.FirstOrDefault(at => at.Retainer is null && at.Character.Matches(who));
-                var has = bags is null ? 0 : Count(bags, item, quality);
-                // Unobserved bags hold nothing to the planner, which refuses the line as DestinationUnknown.
-                entries.Add(new((bags?.Character ?? who) with { }, null, has + units, has + units));
+                // Listed on arrival: into the bags a batch at a time, each batch listed before the next.
+                var toList = Math.Clamp(group.Where(t => ListingPlanCatalog.SameCharacter(t.Destination, who)).Sum(t => t.ListQuantity), 0, units);
+                if (toList > 0 && Line(toList, who, null) is { Rule: { } listed } list)
+                    marks.Add(new(listed.Id, list.Receiver with { }, list.Moved, listingRetainer));
+                // The reserve share is kept: it goes to the item's homes in rank order, wherever they are.
+                var reserve = units - toList;
+                if (reserve <= 0) continue;
+                IReadOnlyList<PlacementHome> homes = PlacementCatalog.Find(placements ?? [], plan.Owner, item, quality)?.Homes ?? [];
+                var route = PlacementRouter.RouteOne(new(item, name, isHq, reserve), homes, observed, projected, _ => stackSize);
+                foreach (var allocation in route.Allocations.Where(allocation => allocation.Units > 0))
+                    if (Line(allocation.Units, allocation.Character, allocation.RetainerId) is { Rule: { } homed } home)
+                        homeLines[homed.Id] = (home.Sources, home.Receiver, allocation.RetainerId, home.Moved);
+                if (route.Unplaced > 0) stays.Add((who, route, homes));
             }
-            rules.Add(new TargetPlanItem
+            // Units no home took were never drawn from a giver: they stay in the last source containers.
+            var keepers = string.Join(", ", givers.Where(giver => giver.Left > 0).Select(giver => giver.At.Character.CharacterName)
+                .Distinct(StringComparer.OrdinalIgnoreCase));
+            foreach (var (who, route, homes) in stays)
             {
-                StowagePlanId = stowage.Id,
-                ItemId = item,
-                ItemName = group.First().ItemName,
-                Quality = quality,
-                Courier = new CourierLine { Entries = entries.ToImmutable() },
-            });
+                var unseen = route.UnobservedHomes.FirstOrDefault();
+                var (code, home) = route.UnplacedReason switch
+                {
+                    PlacementRouter.NoHome => ("HomeMissing", (PlacementHome?)null),
+                    PlacementRouter.AtCap => ("HomeAtCap", homes.FirstOrDefault()),
+                    _ when unseen is not null => ("HomeUnobserved", unseen),
+                    _ => ("HomeFull", homes.FirstOrDefault()),
+                };
+                unplaced.Add(new(Guid.Empty, name, code, keepers.Length == 0 ? null : keepers,
+                    home is null ? who.CharacterName : HomeOwner(home, observed),
+                    To: home is null ? null : new(home.RetainerId, home.Character.LocalContentId), Units: route.Unplaced));
+            }
         }
-        return CourierPlanner.Build(stowage, rules, locations, carrier, settings, metadata, worldRegion: worldRegion);
+        var built = CourierPlanner.Build(stowage, rules, locations, carrier, settings, metadata, worldRegion: worldRegion, listOnArrival: marks);
+        // A home the courier cannot deliver to keeps its line's units with the source like any other unplaced reserve:
+        // one the courier planner finds full or unobserved (the cache and the courier's view can differ), or one it
+        // cannot reach at all (no meeting bell, another account or region), which keeps the planner's own refusal with
+        // the units that stay. Refusals of listed lines, and those that hold for the whole plan, still block the run.
+        bool StaysBehind(Refusal refusal) => homeLines.ContainsKey(refusal.Line) && !CourierSession.IsPlanWide(refusal.Code);
+        foreach (var refusal in built.Refusals.Where(StaysBehind))
+        {
+            var line = homeLines[refusal.Line];
+            unplaced.Add(refusal.Code is "DestinationFull" or "DestinationUnknown"
+                ? new(refusal.Line, refusal.Name, refusal.Code == "DestinationFull" ? "HomeFull" : "HomeUnobserved",
+                    line.Sources.Length == 0 ? null : line.Sources, line.Home.CharacterName,
+                    To: new(line.Retainer, line.Home.LocalContentId), Units: line.Units)
+                : refusal.Units is null ? refusal with { Units = line.Units } : refusal);
+        }
+        return built with { Refusals = [.. built.Refusals.Where(refusal => !StaysBehind(refusal))], Unplaced = unplaced.ToImmutable() };
     }
+
+    /// <summary>One source container's part of an item's supply: what it holds and what it has yet to give a line.</summary>
+    private sealed class Giver(CourierLocation at, int has, int left)
+    {
+        public CourierLocation At { get; } = at;
+        public int Has { get; } = has;
+        public int Left { get; set; } = left;
+    }
+
+    private static string HomeOwner(PlacementHome home, IReadOnlyDictionary<ulong, CachedRetainer> observed) =>
+        home.Character.CharacterName is { Length: > 0 } named ? named
+            : observed.GetValueOrDefault(home.RetainerId)?.Owner.CharacterName is { Length: > 0 } cached ? cached : "another character";
 
     private static int Count(CourierLocation at, uint item, ItemQualityPolicy quality) =>
         at.Inventory.Stock.Where(stack => stack.ItemId == item &&

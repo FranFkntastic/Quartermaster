@@ -89,6 +89,15 @@ internal sealed class CourierAutoResume
         "OwnerNotPaired",                 // the owner is not paired on the carrier
         "CarrierOptInOff",                // the carrier no longer carries for others
         "NoAttunedAetheryte",             // no attuned aetheryte to travel by
+        // A list-on-arrival pass ended on its own: a lockout, a move to check or a changed plan is never retried blindly.
+        "ListOnArrivalStopped",           // the destination's listing pass stopped (a market-board lockout included)
+        "ListOnArrivalTimedOut",          // the listing pass was stopped at its deadline
+        "ListOnArrivalDeadline",          // the listing pass outran its deadline and may still be ending
+        "ListOnArrivalNotStarted",        // the market run could not start (review pending, busy or unsaved state)
+        "ListOnArrivalPlanChanged",       // the Listing Plan was deleted, or no longer lists the delivered item on the destination
+        "ListOnArrivalStalled",           // a pass listed nothing because of a named limit (retainer listing slots full, ...)
+        "ListOnArrivalSatisfied",         // the destination's listings are full; the rest was not handed in
+        "ListOnArrivalUnavailable",       // no listing pass is wired on this client
         // Hand-off, settlement and trade-record evidence that does not settle (the pane labels these mismatch/unverified).
         "ManifestDeltaMismatch",          // bag deltas differ from the manifest
         "ManifestDeltaOutOfRange",        // a delta falls outside the manifest's bounds

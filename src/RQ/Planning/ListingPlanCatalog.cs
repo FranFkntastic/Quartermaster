@@ -857,6 +857,23 @@ public static class ListingPlanCatalog
     }
 
     /// <summary>
+    /// The part of <paramref name="slice"/> that concerns <paramref name="items"/>, with the same id, revision, owner,
+    /// name and supply sources: those items' assignments (enabled or not) and reserves. A market run over it lists and
+    /// reprices those items alone; <paramref name="slice"/> itself is never changed.
+    /// </summary>
+    public static ListingPlan ForItems(ListingPlan slice, IReadOnlySet<uint> items) => new()
+    {
+        Id = slice.Id,
+        Revision = slice.Revision,
+        Owner = slice.Owner with { },
+        Name = slice.Name,
+        UpdatedAtUtc = slice.UpdatedAtUtc,
+        Assignments = slice.Assignments.Where(assignment => items.Contains(assignment.ItemId)).Select(Copy).ToList(),
+        Reserves = slice.Reserves.Where(reserve => items.Contains(reserve.ItemId)).Select(Copy).ToList(),
+        SupplySources = CopySupplySources(slice.SupplySources),
+    };
+
+    /// <summary>
     /// Sets one item's unit price on every assignment of it at that quality, whichever character lists it, so two
     /// characters of one plan never drift apart on the same board. A row can still be given its own price afterwards.
     /// Returns the number of assignments whose price changed.
