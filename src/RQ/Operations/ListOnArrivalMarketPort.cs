@@ -194,7 +194,13 @@ internal sealed class ListOnArrivalMarketPort(MarketRunExecutor markets, Func<Qu
         var local = retainer is { } id
             ? MultiCharacterMarketRunExecutor.LocalRetainerSlice(latest, id, character)
             : MultiCharacterMarketRunExecutor.LocalCharacterSlice(latest, character);
-        return ListingPlanCatalog.ForItems(local, batch.Select(shipment => shipment.Item).ToHashSet());
+        // Narrow to the item-quality variants delivered: a pass must not list the other quality from stock the
+        // transfer was sized against, which would strand the delivery in the bags.
+        var narrowed = ListingPlanCatalog.ForItems(local, batch.Select(shipment => shipment.Item).ToHashSet());
+        var variants = batch.Select(shipment => (shipment.Item, shipment.Hq)).ToHashSet();
+        narrowed.Assignments = narrowed.Assignments.Where(a => variants.Contains((a.ItemId, a.Quality == ItemQualityPolicy.HqOnly))).ToList();
+        narrowed.Reserves = narrowed.Reserves.Where(r => variants.Contains((r.ItemId, r.Quality == ItemQualityPolicy.HqOnly))).ToList();
+        return narrowed;
     }
 
     /// <summary>
