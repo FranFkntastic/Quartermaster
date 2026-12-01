@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
+using Franthropy.Dalamud.UI.Tables;
 using RQ.AgentBridge;
 using RQ.Courier;
 using RQ.Domain;
@@ -16,7 +17,7 @@ internal readonly record struct CourierStartGate(bool Offer, bool CanStart, stri
 
 /// <summary>One container of a character as the destination picker shows it; Free and Has are null when it was never observed.</summary>
 internal sealed record CourierContainer(ulong? Retainer, string Name, int Capacity, int? Free, int? Has,
-    IReadOnlyList<(string Name, long Quantity)> Contents)
+    IReadOnlyList<DalamudContainerContent> Contents)
 {
     internal int? Stacks => Free is { } free ? Capacity - free : null;
 }
@@ -461,8 +462,9 @@ public sealed class CourierSession
                 return new(retainer, name, capacity, null, null, []);
             var held = items.Where(item => item.ItemId > 0 && item.Quantity > 0).ToArray();
             var contents = held.GroupBy(item => item.ItemId)
-                .Select(group => (Name: group.Select(item => item.ItemName).FirstOrDefault(text => !string.IsNullOrWhiteSpace(text)) ?? metadata(group.Key).Name,
-                    Quantity: group.Sum(item => (long)item.Quantity)))
+                .Select(group => new DalamudContainerContent(
+                    group.Select(item => item.ItemName).FirstOrDefault(text => !string.IsNullOrWhiteSpace(text)) ?? metadata(group.Key).Name,
+                    group.Sum(item => (long)item.Quantity)))
                 .OrderByDescending(entry => entry.Quantity)
                 .ThenBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase)
                 .ToArray();
