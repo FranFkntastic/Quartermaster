@@ -535,7 +535,9 @@ internal sealed partial class MarketRunPane
         homePicker.Draw(
             () => planCharacters
                 .Select(character => ContainerPicks.Group(character, Containers(runtime, character, item)
-                    .Where(c => c.Retainer is { } retainer && !homes.Any(home => home.SameHome(character, retainer)))))
+                    .Where(c => c.Retainer is { } retainer && !homes.Any(home => home.SameHome(character, retainer)))
+                    // Free slots after this run's planned deliveries, as the Room column shows them.
+                    .Select(c => c with { Free = arrivals.Room(c.Retainer!.Value)?.After ?? c.Free })))
                 .ToArray(),
             pick => Place(runtime, session, item, PlacementOperation.AddFallback, pick.Value.Character, pick.Value.Retainer!.Value),
             $"Add as #{homes.Count + 1:N0}",

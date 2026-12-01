@@ -706,7 +706,7 @@ internal sealed partial class TransferPlanWorkspace
             var routing = changes.ToDictionary(change => change.Key, change => change.Routing);
             return MutateRules(owner, plan.Id, routing.Keys.ToArray(),
                 rule => rule.Routing = routing[rule.Id].Copy());
-        }, describe: retainer => courier.Containers(runtime, runtime.Owner, 0, ItemQualityPolicy.Any).FirstOrDefault(c => c.Retainer == retainer));
+        }, describe: retainer => courier.Containers(runtime, owner, 0, ItemQualityPolicy.Any).FirstOrDefault(c => c.Retainer == retainer));
     }
 
     /// <summary>
