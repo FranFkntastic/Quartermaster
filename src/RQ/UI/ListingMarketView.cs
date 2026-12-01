@@ -538,7 +538,7 @@ internal sealed class ListingMarketView
         State(Pair(f.Mine).ItemId, ListingRetainerProjection.Quality(f.Mine)).Override?.Spec is not null;
 
     // The item card's columns in ems: the ladder column's least width, and the narrowest Custom and staircase columns.
-    private const float LadderColumnEm = 21, CustomColumnEm = 17, ChartColumnEm = 14;
+    private const float LadderColumnEm = 21, CustomColumnEm = 15, ChartColumnEm = 11;
     private static float FloorInputWidth => 96 * ImGuiHelpers.GlobalScale;
 
     /// <summary>The ladder column's width, widened when the Floor or Profile row beneath the ladder needs more.</summary>

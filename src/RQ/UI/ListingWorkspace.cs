@@ -570,7 +570,7 @@ internal sealed class ListingWorkspace
             AgentBridgeUiControlKind.Reveal, Market is not null, open, label, () => TerracingOpen = !TerracingOpen);
     }
 
-    private const float PlanFieldsEm = 18, PlanSideEm = 20;
+    private const float PlanFieldsEm = 15, PlanSideEm = 20;
     private float itemCardHeight, planCardHeight;
 
     private static string ApplyLabel(int inheriting) => $"Apply to {inheriting} inheriting item{(inheriting == 1 ? "" : "s")}";
