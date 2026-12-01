@@ -124,6 +124,12 @@ public sealed class MarketRunRecord
     public int TargetUnavailableListings { get; set; }
     /// <summary>Planned listings a visit that passed the roster check still failed to post.</summary>
     public int ListingsNotMade { get; set; }
+    /// <summary>
+    /// The courier run whose list-on-arrival pass this is; null for a market run of its own. Market run history shows
+    /// one courier run's passes as a single entry.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? CourierRun { get; set; }
     public bool RequiresAcknowledgement => State == "Interrupted" || NeedsCheck.Count > 0 ||
         Mutations.Any(m => m.Outcome is null or MarketMutationOutcome.Indeterminate);
 }
@@ -204,6 +210,15 @@ public sealed class MarketRunExecutor(
     private readonly HashSet<ulong> unavailableRetainers = [];
     private readonly Dictionary<Guid, int> plannedListings = [];
     private readonly HashSet<uint> reserveHomes = [];
+    // True for a borrowed pass (RunBorrowedAsync): it posts from the bags and does nothing else.
+    private bool borrowedPass;
+    private readonly List<string> passLimits = [];
+    /// <summary>
+    /// What kept bag stock off the board in the last borrowed pass, each naming its retainer or item and the limit it
+    /// hit (listing slots full, stacks smaller than one listing, a retainer that cannot be visited). Empty for a pass
+    /// that hit none, and for every run of its own.
+    /// </summary>
+    internal IReadOnlyList<string> PassLimits { get; private set; } = [];
     private readonly object persistenceGate = new();
     public bool IsRunning => Volatile.Read(ref running) != 0;
     private bool disposed;
@@ -266,24 +281,27 @@ public sealed class MarketRunExecutor(
 
     /// <summary>
     /// A listing pass inside another automation that already holds the lease (the courier listing a hand-in batch on
-    /// arrival): the same run as <see cref="RunAsync"/>, listing only, nothing stowed or relocated, under
-    /// <paramref name="lease"/> instead of one of its own. The lease stays with its holder; the task ends only once every
-    /// late session call of the pass has settled, so the holder never moves on beside one. Does not start (a completed
-    /// task, <see cref="Result"/> unchanged) while another run is going, the last one needs review, or the lease is
-    /// not the held one.
+    /// arrival), under <paramref name="lease"/> instead of one of its own. It posts what the bags hold toward the
+    /// listings <paramref name="evaluation"/> found short and does nothing else: nothing is gathered from retainers or
+    /// the saddlebag, repriced, pulled off the board, topped up, stowed or relocated, and only retainers the bags can
+    /// back a short listing on are opened. A visit that ends early ends the whole pass (it is never met again at the
+    /// next retainer). The lease stays with its holder; the task ends only once every late session call of the pass has
+    /// settled, so the holder never moves on beside one. Does not start (a completed task, <see cref="Result"/>
+    /// unchanged) while another run is going, the last one needs review, or the lease is not the held one.
     /// </summary>
-    internal Task RunBorrowedAsync(ListingPlan plan, MarketRunEvaluation evaluation, IDisposable lease)
+    /// <param name="courierRun">The courier run the pass belongs to, recorded on its <see cref="MarketRunRecord.CourierRun"/>.</param>
+    internal Task RunBorrowedAsync(ListingPlan plan, MarketRunEvaluation evaluation, IDisposable lease, Guid courierRun)
     {
         lock (persistenceGate)
         {
             if (disposed || IsRunning || !automation.Owns(lease) || Result?.RequiresAcknowledgement == true || PersistenceError is not null)
                 return Task.CompletedTask;
-            return ActiveTask = RunCoreAsync(plan, evaluation, false, false, [], lease);
+            return ActiveTask = RunCoreAsync(plan, evaluation, false, false, [], lease, courierRun);
         }
     }
 
     private async Task RunCoreAsync(ListingPlan plan, MarketRunEvaluation evaluation, bool draftDirty, bool reorganizeRetainers,
-        IReadOnlyList<ItemPlacementRule> ownerPlacements, IDisposable? borrowed)
+        IReadOnlyList<ItemPlacementRule> ownerPlacements, IDisposable? borrowed, Guid? courierRun = null)
     {
         var listingWork = HasListingWork(evaluation);
         if (draftDirty || !evaluation.IsComplete || evaluation.PlanId != plan.Id || evaluation.PlanRevision != plan.Revision ||
@@ -306,16 +324,22 @@ public sealed class MarketRunExecutor(
             plannedListings.Clear();
             reserveHomes.Clear();
             reserveHomes.UnionWith(placements.Select(p => p.ItemId));
+            borrowedPass = borrowed is not null;
+            passLimits.Clear();
+            PassLimits = [];
             topUpActive = false;
             Volatile.Write(ref posted, 0);
             ListingTarget = evaluation.Retainers.Sum(r => r.RefillListings.IsKnown ? r.RefillListings.Value : 0);
             var record = new MarketRunRecord { ForceReorganize = reorganizeRetainers, StartedAtUtc = DateTime.UtcNow, PlanId = plan.Id, PlanRevision = plan.Revision, Owner = plan.Owner with { },
-                Assignments = plan.Assignments.Where(a => a.Enabled).Select(ListingPlanCatalog.Copy).ToList() };
+                Assignments = plan.Assignments.Where(a => a.Enabled).Select(ListingPlanCatalog.Copy).ToList(), CourierRun = courierRun };
             ResolveRetainerNames(record);
             AutoRetainerSuppression.Scope? scope = null;
             var sessionStarted = false;
             var scannedRetainers = new HashSet<ulong>();
-            var stowageEntered = false;
+            // Retainers a borrowed pass opened; it leaves the rest of the plan's retainers alone.
+            var visitedRetainers = new HashSet<ulong>();
+            // A borrowed pass only lists: its holder places the stock, so there is no stow step to enter or skip.
+            var stowageEntered = borrowed is not null;
             try
             {
                 Persist(record);
@@ -339,21 +363,24 @@ public sealed class MarketRunExecutor(
                     Status = "Checking listing retainers";
                     await CheckListingTargetsAsync(record, evaluation).ConfigureAwait(false);
                     Check(record);
-                    Status = "Gathering stock";
-                    // Gather only for listings the run can make: a retainer that failed the check
-                    // contributes no units, so nothing leaves a retainer for a listing it cannot take.
-                    var listable = evaluation.Retainers.Where(r => !unavailableRetainers.Contains(r.RetainerId) && !missingRetainers.Contains(r.RetainerId))
-                        .SelectMany(r => r.Assignments).Where(a => a.RefillListings is { IsKnown: true, Value: > 0 })
-                        .GroupBy(a => (a.Assignment.ItemId, a.Assignment.Quality))
-                        .ToDictionary(g => g.Key, g => g.Sum(a => a.RefillListings.Value * Math.Max(0, a.Assignment.QuantityPerListing)));
-                    var targets = evaluation.Items.Where(i => listable.GetValueOrDefault((i.ItemId, i.Quality)) > 0)
-                        .Select(i => new MarketGatherTarget(i.ItemId, i.ItemName, i.Quality, listable[(i.ItemId, i.Quality)])).ToArray();
                     foreach (var a in evaluation.Retainers.SelectMany(r => r.Assignments))
                         plannedListings[a.Assignment.Id] = a.RefillListings is { IsKnown: true, Value: > 0 } refill ? refill.Value : 0;
-                    // Gather owns per-call deadlines, not a single deadline for a multi-retainer route.
-                    await GatherAsync(record, targets).ConfigureAwait(false);
-                    Check(record);
-                    await routeDeadline.RunAsync(async t => { await driver.RequireRetainerListAsync(t).ConfigureAwait(false); return true; }).ConfigureAwait(false);
+                    if (borrowed is null)
+                    {
+                        Status = "Gathering stock";
+                        // Gather only for listings the run can make: a retainer that failed the check
+                        // contributes no units, so nothing leaves a retainer for a listing it cannot take.
+                        var listable = evaluation.Retainers.Where(r => !unavailableRetainers.Contains(r.RetainerId) && !missingRetainers.Contains(r.RetainerId))
+                            .SelectMany(r => r.Assignments).Where(a => a.RefillListings is { IsKnown: true, Value: > 0 })
+                            .GroupBy(a => (a.Assignment.ItemId, a.Assignment.Quality))
+                            .ToDictionary(g => g.Key, g => g.Sum(a => a.RefillListings.Value * Math.Max(0, a.Assignment.QuantityPerListing)));
+                        var targets = evaluation.Items.Where(i => listable.GetValueOrDefault((i.ItemId, i.Quality)) > 0)
+                            .Select(i => new MarketGatherTarget(i.ItemId, i.ItemName, i.Quality, listable[(i.ItemId, i.Quality)])).ToArray();
+                        // Gather owns per-call deadlines, not a single deadline for a multi-retainer route.
+                        await GatherAsync(record, targets).ConfigureAwait(false);
+                        Check(record);
+                        await routeDeadline.RunAsync(async t => { await driver.RequireRetainerListAsync(t).ConfigureAwait(false); return true; }).ConfigureAwait(false);
+                    }
                     foreach (var id in missingRetainers)
                     {
                         var stale = record.Assignments.Where(a => a.RetainerId == id).ToArray();
@@ -362,15 +389,23 @@ public sealed class MarketRunExecutor(
                         warning?.Invoke(message);
                         Add(record, message);
                         ListingTarget = Math.Max(0, ListingTarget - evaluation.Retainers.Where(r => r.RetainerId == id).Sum(r => r.RefillListings.IsKnown ? r.RefillListings.Value : 0));
+                        if (borrowedPass && evaluation.Retainers.Any(r => r.RetainerId == id && r.Assignments.Any(a => a.ShortListings is { IsKnown: true, Value: > 0 })))
+                            passLimits.Add($"retainer ID {id} is not on {record.Owner.CharacterName}'s retainer roster");
                     }
                     var visits = record.Assignments.Where(a => !missingRetainers.Contains(a.RetainerId)).GroupBy(a => a.RetainerId)
                         .Select(g => new RetainerVisit(g.Key, g.Select(a => a.RetainerName).FirstOrDefault(n => !string.IsNullOrWhiteSpace(n)) ?? $"Retainer {g.Key}", g.ToArray()))
                         .OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase).ThenBy(g => g.Id).ToArray();
-                    foreach (var visit in visits)
-                        await VisitRetainerAsync(record, visit, scannedRetainers, reprice: true).ConfigureAwait(false);
-                    await TopUpAsync(record, visits, scannedRetainers).ConfigureAwait(false);
+                    if (borrowed is not null)
+                        await ListFromBagsAsync(record, evaluation, visits, scannedRetainers, visitedRetainers).ConfigureAwait(false);
+                    else
+                    {
+                        foreach (var visit in visits)
+                            await VisitRetainerAsync(record, visit, scannedRetainers, reprice: true).ConfigureAwait(false);
+                        await TopUpAsync(record, visits, scannedRetainers).ConfigureAwait(false);
+                    }
                 }
-                if (record.NeedsCheck.Count > 0 || record.Mutations.Any(m => m.Outcome is null or MarketMutationOutcome.Indeterminate))
+                if (borrowed is not null) Check(record);
+                else if (record.NeedsCheck.Count > 0 || record.Mutations.Any(m => m.Outcome is null or MarketMutationOutcome.Indeterminate))
                 {
                     StowSkipped(record, placements, "MarketRunStowSkippedNeedsCheck", "A mutation outcome is unknown.");
                     stowageEntered = true;
@@ -410,7 +445,10 @@ public sealed class MarketRunExecutor(
                             record.NeedsCheck.Count > 0 ? "MarketRunStowSkippedNeedsCheck" : "MarketRunStowSkippedStopped", record.Reason);
                     if (sessionStarted)
                         await EndBellSessionAsync(record).ConfigureAwait(false);
-                    record.ListingSummaryComplete = record.Assignments.Select(a => a.RetainerId).Distinct().All(scannedRetainers.Contains);
+                    // A borrowed pass's still-short count starts from its evaluation, so only the retainers it opened need a scan.
+                    record.ListingSummaryComplete = (borrowed is null ? record.Assignments.Select(a => a.RetainerId).Distinct() : visitedRetainers)
+                        .All(scannedRetainers.Contains);
+                    PassLimits = [.. passLimits.Distinct(StringComparer.Ordinal)];
                     record.FinishedAtUtc = DateTime.UtcNow;
                     Status = record.State + (record.Reason.Length == 0 ? string.Empty : $": {record.Reason}");
                     Result = record;
@@ -437,6 +475,33 @@ public sealed class MarketRunExecutor(
     }
 
     private sealed record RetainerVisit(ulong Id, string Name, ListingPlanAssignment[] Assignments);
+
+    /// <summary>
+    /// The whole of a borrowed pass's listing work: each retainer short of a listing the bags can back right now is
+    /// opened once and posted to, from the bags alone. Still short starts from the evaluation, so a retainer the pass
+    /// never opens keeps its shortfall instead of reading as met. The summoning bell is not touched when the bags can
+    /// back nothing.
+    /// </summary>
+    private async Task ListFromBagsAsync(MarketRunRecord record, MarketRunEvaluation evaluation, IReadOnlyList<RetainerVisit> visits,
+        HashSet<ulong> scannedRetainers, HashSet<ulong> visitedRetainers)
+    {
+        foreach (var a in evaluation.Retainers.SelectMany(r => r.Assignments))
+            shortByAssignment[a.Assignment.Id] = a.ShortListings is { IsKnown: true, Value: > 0 } missing ? missing.Value : 0;
+        record.StillShort = shortByAssignment.Values.Sum();
+        foreach (var visit in visits)
+        {
+            if (unavailableRetainers.Contains(visit.Id)) continue;
+            Check(record);
+            var player = await deadline.RunAsync(driver.PlayerAsync).ConfigureAwait(false);
+            if (!visit.Assignments.Any(a => a.QuantityPerListing > 0 && shortByAssignment.GetValueOrDefault(a.Id) > 0 &&
+                    player.Stacks.Where(s => s.ItemId == a.ItemId && s.IsHighQuality == (a.Quality == ItemQualityPolicy.HqOnly)).Sum(s => s.Quantity) >= a.QuantityPerListing))
+                continue;
+            if (visitedRetainers.Count == 0)
+                await routeDeadline.RunAsync(async t => { await driver.RequireRetainerListAsync(t).ConfigureAwait(false); return true; }).ConfigureAwait(false);
+            visitedRetainers.Add(visit.Id);
+            await VisitRetainerAsync(record, visit, scannedRetainers, reprice: false).ConfigureAwait(false);
+        }
+    }
 
     private void StowSkipped(MarketRunRecord record, IReadOnlyList<ItemPlacementRule> planPlacements, string code, string reason)
     {
@@ -495,6 +560,8 @@ public sealed class MarketRunExecutor(
                 $"skipped before gathering: {skipped}{(reprices > 0 ? $"; {reprices} reprices not attempted" : string.Empty)}. Nothing was retrieved for this retainer's listings.";
             warning?.Invoke(message);
             Add(record, message);
+            if (borrowedPass && work.Any(a => a.ShortListings is { IsKnown: true, Value: > 0 }))
+                passLimits.Add($"{name} cannot be visited ({blocked.Code}: {blocked.Detail})");
         }
         Persist(record);
     }
@@ -524,6 +591,7 @@ public sealed class MarketRunExecutor(
         scannedRetainers.Remove(id);
         var opened = false;
         var mutationsBefore = record.Mutations.Count;
+        string? endedEarly = null;
         try
         {
             await Step(t => driver.OpenAsync(id, name, t)).ConfigureAwait(false);
@@ -534,15 +602,17 @@ public sealed class MarketRunExecutor(
         {
             // Mutate recorded the receipt; name the listings this visit therefore did not make.
             var failed = record.Mutations.Skip(mutationsBefore).LastOrDefault(m => m.Intent.RetainerId == id && m.Outcome != MarketMutationOutcome.Committed);
-            ReportListingNotMade(record, visit, mutationsBefore, failed is null ? "a listing mutation did not commit"
-                : $"{failed.Intent.Kind} {failed.Intent.ItemName} × {failed.Intent.Quantity} ended {failed.Outcome?.ToString() ?? "unresolved"} ({failed.Code}: {failed.Message})");
+            endedEarly = failed is null ? "a listing mutation did not commit"
+                : $"{failed.Intent.Kind} {failed.Intent.ItemName} × {failed.Intent.Quantity} ended {failed.Outcome?.ToString() ?? "unresolved"} ({failed.Code}: {failed.Message})";
+            ReportListingNotMade(record, visit, mutationsBefore, endedEarly);
         }
         catch (OperationCanceledException) { throw; }
         catch (RunStoppedException) { throw; }
         catch (Exception e) when (!persistenceFailed && !driverUnsettled && !MarketRunDeadline.HasUnsettled)
         {
             warning?.Invoke($"MarketRunRetainerVisitEnded: retainer={name}{(topUpActive ? " (top-up)" : string.Empty)}: {e.Message}");
-            ReportListingNotMade(record, visit, mutationsBefore, opened ? e.Message : $"could not open the retainer ({e.Message})");
+            endedEarly = opened ? e.Message : $"could not open the retainer ({e.Message})";
+            ReportListingNotMade(record, visit, mutationsBefore, endedEarly);
         }
         finally
         {
@@ -581,6 +651,10 @@ public sealed class MarketRunExecutor(
             if (CanCleanUp(record))
                 await Step(driver.ReturnAsync).ConfigureAwait(false);
         }
+        // A borrowed pass never carries on past a visit that ended early: whatever refused this retainer (the
+        // market board locking the session out included) must not be met again at the next one.
+        if (borrowedPass && endedEarly is not null)
+            throw new RunStoppedException($"{name}: {endedEarly}; the pass ended there and nothing further was posted.");
         Check(record);
     }
 
@@ -881,9 +955,15 @@ public sealed class MarketRunExecutor(
             }
             allocations.Add((a, backed));
             var split = Math.Min(missing, availableUnits / a.QuantityPerListing) - backed;
-            if (split > 0) { record.SplitStacks += split; Add(record, $"{a.ItemName}: split across stacks {split}"); }
+            if (split > 0)
+            {
+                record.SplitStacks += split; Add(record, $"{a.ItemName}: split across stacks {split}");
+                if (borrowedPass) passLimits.Add($"{a.ItemName} in the bags is split across stacks smaller than one listing of {a.QuantityPerListing}");
+            }
         }
-        while (true)
+        // A borrowed pass never pulls: its plan is narrowed to the delivered items, so the plan's own listings of
+        // every other item would read as unplanned here.
+        while (!borrowedPass)
         {
             Check(record);
             player = await deadline.RunAsync(driver.PlayerAsync).ConfigureAwait(false);
@@ -924,13 +1004,23 @@ public sealed class MarketRunExecutor(
                 var held = ListingPlanEvaluator.MatchListings(assignments, Rows(id, name, listings))
                     .Count(m => m.AssignmentId == a.Id && m.Kind is ListingMatchKind.Exact or ListingMatchKind.PriceDiffers or ListingMatchKind.UnknownPrice);
                 if (held >= a.ListingCount) break;
-                if (listings.Count >= MarketRunPlanner.ListingCapacity) { record.NoSlot += refill - n; break; }
+                if (listings.Count >= MarketRunPlanner.ListingCapacity)
+                {
+                    record.NoSlot += refill - n;
+                    if (borrowedPass)
+                        passLimits.Add($"{name}'s {MarketRunPlanner.ListingCapacity} listing slots are full ({refill - n} {a.ItemName} listing(s) had no slot)");
+                    break;
+                }
                 player = await deadline.RunAsync(driver.PlayerAsync).ConfigureAwait(false);
                 var stock = player.Stacks.Where(s => s.ItemId == a.ItemId && s.IsHighQuality == (a.Quality == ItemQualityPolicy.HqOnly)).ToArray();
                 var source = stock.FirstOrDefault(s => s.Quantity >= a.QuantityPerListing);
                 if (source is null)
                 {
-                    if (stock.Sum(s => s.Quantity) >= a.QuantityPerListing) record.SplitStacks += refill - n;
+                    if (stock.Sum(s => s.Quantity) >= a.QuantityPerListing)
+                    {
+                        record.SplitStacks += refill - n;
+                        if (borrowedPass) passLimits.Add($"{a.ItemName} in the bags is split across stacks smaller than one listing of {a.QuantityPerListing}");
+                    }
                     Add(record, $"{a.ItemName}: {(stock.Sum(s => s.Quantity) >= a.QuantityPerListing ? "split across stacks" : "still short for stock")} {refill - n}");
                     break;
                 }
@@ -1060,6 +1150,8 @@ public sealed class MarketRunExecutor(
 
     private Task<bool> Step(Func<CancellationToken, Task> action) => deadline.RunAsync(async t => { await action(t).ConfigureAwait(false); return true; });
 
+    /// <summary>The stop reason of a run whose Listing Plan was edited under it: it stopped before its next mutation.</summary>
+    internal const string PlanChangedReason = "Listing Plan changed; run stopped before the next mutation.";
     internal const string BellSessionNotEndedCode = "MarketRunBellSessionNotEnded";
     internal const string BellSessionLeftOpenCode = "MarketRunBellSessionCleanupSkipped";
 
@@ -1113,7 +1205,7 @@ public sealed class MarketRunExecutor(
         if (plan is null) throw new RunStoppedException("The Listing Plan was deleted or the character is still loading.");
         if (!plan.Owner.HasStableIdentity) throw new RunStoppedException("Character identity is unstable.");
         if (plan.Id != record.PlanId || plan.Revision != record.PlanRevision || !plan.Owner.Matches(record.Owner))
-            throw new RunStoppedException("Listing Plan changed; run stopped before the next mutation.");
+            throw new RunStoppedException(PlanChangedReason);
     }
     private void Persist(MarketRunRecord record)
     {

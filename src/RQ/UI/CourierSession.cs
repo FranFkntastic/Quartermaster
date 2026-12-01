@@ -1179,6 +1179,8 @@ public sealed class CourierSession
             "ListOnArrivalTimedOut" => "Listing on arrival timed out",
             "ListOnArrivalNotStarted" or "ListOnArrivalUnavailable" => "Listing on arrival could not start",
             "ListOnArrivalPlanChanged" => "Listing Plan changed mid-supply",
+            "ListOnArrivalStalled" => "Listing on arrival stalled",
+            "ListOnArrivalSatisfied" => "Listings already full",
             "ListOnArrivalStockUnobserved" => "Delivered stock not observed",
             _ when code.EndsWith("Deadline", StringComparison.Ordinal) => "Timed out",
             _ => "Run stopped",

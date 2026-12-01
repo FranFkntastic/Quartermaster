@@ -226,6 +226,8 @@ public sealed class CourierConductor
     /// such deliveries fails its first List step as ListOnArrivalUnavailable without it, before the next hand-in.
     /// </summary>
     internal ICourierListingPort? Listing { get; set; }
+    // A listing pass that outran its budget is told to stop and given this long to end its bell session before the run faults.
+    private static readonly TimeSpan ListSettleGrace = TimeSpan.FromSeconds(150);
     /// <summary>
     /// The schedule with a List step behind the Deposit that just credited <paramref name="deposited"/>, for the units
     /// of it the plan lists on arrival; unchanged when there are none. <paramref name="at"/> is where the next step
@@ -235,6 +237,31 @@ public sealed class CourierConductor
     {
         ImmutableArray<Shipment> listed = [.. credited.Where(r.Plan.ListsOnArrival)];
         return listed.IsEmpty ? r.Schedule : r.Schedule.Insert(at, new(CourierPhase.List, deposited.Trip, listed, deposited.Dropoff));
+    }
+    /// <summary>
+    /// Why the run stops after a list-on-arrival pass that ended clean, or null when the next hand-in may follow.
+    /// ListOnArrivalStalled: the pass put none of the batch on the board and named the limit that stopped it.
+    /// ListOnArrivalSatisfied: the destination holds every listing the plan asks of it for the batch's items, yet more
+    /// of them are still bound for its board; those are not handed in. Both name where every unit is.
+    /// </summary>
+    private static CourierFault? ListHalt(CourierJournal r, ImmutableArray<CourierStep> steps, CourierStep s, OwnerScope destination,
+        InventoryView before, InventoryView after, OwnerScope carrier, CourierListed listed)
+    {
+        var keys = s.Batch.Select(x => (x.Item, x.Hq)).ToHashSet();
+        bool Bound(Shipment x) => keys.Contains((x.Item, x.Hq)) && r.Plan.ListsOnArrival(x) && CourierPlanner.Exact(x.Destination, destination);
+        // Units of the same items still to hand in for this character's board: with the carrier, or not yet picked up.
+        var coming = steps.Skip(r.Cursor + 1).Where(x => x.Phase == CourierPhase.HandIn).SelectMany(x => x.Batch).Where(Bound).Sum(x => (long)x.Units);
+        var held = Math.Min(coming, r.Custody.Where(Bound).Sum(x => (long)x.Units));
+        var who = destination.CharacterName;
+        var names = string.Join(", ", s.Batch.Select(x => x.Name).Distinct(StringComparer.Ordinal));
+        var elsewhere = (held > 0 ? $" {held:N0} more stay with {carrier.CharacterName}." : "") +
+            (coming > held ? $" {coming - held:N0} more were not picked up and stay with their source." : "");
+        var gone = keys.Sum(key => Math.Max(0L, (long)before.Count(key.Item, key.Hq) - after.Count(key.Item, key.Hq)));
+        if (listed.Satisfied)
+            return coming == 0 ? null : new(CourierOutcome.Failed, "ListOnArrivalSatisfied",
+                $"{who} already holds every listing its Listing Plan asks for of {names}; the rest is not handed in.{elsewhere}");
+        return gone > 0 || listed.Limit is not { } limit ? null : new(CourierOutcome.Failed, "ListOnArrivalStalled",
+            $"{who} listed none of the {s.Batch.Sum(x => (long)x.Units):N0} {names} just handed in: {limit}. They stay in {who}'s bags.{elsewhere}");
     }
     private const string RequestIndexName = "courier-requests.json";
     private readonly CourierStore<CourierRequestIndex> requests;
@@ -1078,7 +1105,9 @@ public sealed class CourierConductor
                     throw new CourierFault(CourierOutcome.Failed, shortfall.Key.Item == CourierPlanner.GilItemId
                         ? s.Phase == CourierPhase.Retrieve ? "SourceGilShort" : "DestinationGilShort" : "BagStockShort",
                         $"{shortfall.First().Name}: {owner.Character.CharacterName} holds {owner.Count(shortfall.Key.Item, shortfall.Key.Hq):N0}, the step needs {shortfall.Sum(x => (long)x.Units):N0}.");
-                if (s.Phase == CourierPhase.HandIn && CourierPlanner.SlotsAdded(owner.Stock, s.Batch) > owner.FreeSlots)
+                // A hand-in whose units are listed next leaves one bag slot free for that pass.
+                var bagRoom = Math.Max(0, owner.FreeSlots - (s.Phase == CourierPhase.HandIn && s.Batch.Any(r.Plan.ListsOnArrival) ? 1 : 0));
+                if (s.Phase == CourierPhase.HandIn && CourierPlanner.SlotsAdded(owner.Stock, s.Batch) > bagRoom)
                 {
                     // Hand in retainer-bound stacks before bag-bound ones so each Deposit frees slots for the next batch.
                     var ordered = s.Batch.Any(x => x.To == null) && s.Batch.Any(x => x.To != null)
@@ -1087,7 +1116,7 @@ public sealed class CourierConductor
                     // The longest leading run whose merged stacks fit the free slots (gil needs none; units first fill the
                     // owner's partial stacks of the same item).
                     var count = 0;
-                    while (count < ordered.Length && CourierPlanner.SlotsAdded(owner.Stock, ordered.Take(count + 1)) <= owner.FreeSlots) count++;
+                    while (count < ordered.Length && CourierPlanner.SlotsAdded(owner.Stock, ordered.Take(count + 1)) <= bagRoom) count++;
                     if (count == 0)
                     {
                         // Listed on arrival: the bags were meant to empty onto the board between batches, so name who
@@ -1095,7 +1124,7 @@ public sealed class CourierConductor
                         var waiting = s.Batch.Where(r.Plan.ListsOnArrival).ToArray();
                         throw new CourierFault(CourierOutcome.Failed, "DestinationBagsFull", waiting.Length == 0
                             ? "Cannot accept the next custody stack."
-                            : $"{owner.Character.CharacterName}'s bags have {owner.FreeSlots} free slot(s) after listing; " +
+                            : $"{owner.Character.CharacterName}'s bags have {owner.FreeSlots} free slot(s) after listing, and one stays free for the listing pass; " +
                               $"{waiting.Sum(x => (long)x.Units):N0} {waiting[0].Name} still to list stay with {carrier.Character.CharacterName}.");
                     }
                     if (count < ordered.Length)
@@ -1142,6 +1171,7 @@ public sealed class CourierConductor
                 CourierGame.CanContinue.Value=()=>!stop && !unloaded;
                 information?.Invoke($"{r.Run}/{intent.Id} owner {s.Phase} trip {s.Trip + 1}");
                 CourierReceipt? finished = null;
+                CourierListed? listed = null;
                 switch (s.Phase)
                 {
                     case CourierPhase.EnsureSource when t.Visited:
@@ -1293,6 +1323,7 @@ public sealed class CourierConductor
                         await ConsolidateAsync(r, intent, at.Destination, owner.Character, lease!);
                         break;
                     case CourierPhase.List:
+                    {
                         // The batch is in the destination's bags and credited; the carrier waits at this bell with the
                         // rest (the owner still advertises the run, so the carrier's owner-silence pause never trips).
                         // The pass runs under this run's lease and stops with it. A pass that ends any other way than
@@ -1300,9 +1331,30 @@ public sealed class CourierConductor
                         if (Listing is not { } listing)
                             throw new CourierFault(CourierOutcome.Failed, "ListOnArrivalUnavailable",
                                 $"{owner.Character.CharacterName} cannot list {s.Batch.Sum(x => (long)x.Units):N0} {s.Batch[0].Name} on arrival: no listing pass is available.");
-                        await calls.Call("ListOnArrival", Math.Clamp(300 + s.Batch.Length * 20, 900, 5400), d => listing.ListAsync(
-                            r.Plan, owner, s.Batch, lease!, () => !stop && !unloaded && automation.Owns(lease), d));
+                        Task<Result<CourierListed>>? pass = null;
+                        var expired = false;
+                        try
+                        {
+                            listed = await calls.Call("ListOnArrival", listing.BudgetSeconds(r.Plan, at.Destination, s.Batch), d =>
+                            {
+                                var running = listing.ListAsync(r.Run, r.Plan, owner, s.Batch, lease!,
+                                    () => !expired && !stop && !unloaded && automation.Owns(lease), d);
+                                pass = running;
+                                return running;
+                            });
+                        }
+                        catch (CourierFault late) when (late.Code == "ListOnArrivalDeadline" && pass is { } running)
+                        {
+                            // The pass still holds the summoning bell under this run's lease. It is told to stop and
+                            // waited on (bounded) so it ends its own bell session before the run faults; a pass still
+                            // going after that keeps the lease until it settles (the run's late calls hold it).
+                            expired = true;
+                            if (await Task.WhenAny(running, Task.Delay(ListSettleGrace)) != running) throw;
+                            throw new CourierFault(CourierOutcome.Failed, "ListOnArrivalTimedOut", late.Message +
+                                (running.IsCompletedSuccessfully && running.Result.Detail is { Length: > 0 } ended ? $" {ended}" : " The listing pass was stopped."));
+                        }
                         break;
+                    }
                     case CourierPhase.ReturnCarrier when carrierless:
                         break;
                     case CourierPhase.ReturnOwner:
@@ -1374,6 +1426,11 @@ public sealed class CourierConductor
                 }
                 if(s.Phase==CourierPhase.Deposit)
                     foreach(var shipped in s.Batch)r.Delivered[shipped.Line]=checked(r.Delivered.GetValueOrDefault(shipped.Line)+shipped.Units);
+                // A pass that ended clean is judged by what left the bags (the conductor's own before and after): one that
+                // listed nothing because of a limit, or that left the plan's listings full with more of the same still to
+                // hand in, stops the run here with the step pending, before another hand-in fills the bags.
+                if (listed != null && ListHalt(r, steps, s, at.Destination, owner, r.OwnerCheckpoint ?? owner, carrier.Character, listed) is { } halt)
+                    throw halt;
                 r.Pending = null; r.Cursor++;
                 // Delivered units the plan lists on arrival go onto the board next, before the visit's next hand-in:
                 // journaled with the deposit that credited them, so a restart can neither skip nor repeat the step.

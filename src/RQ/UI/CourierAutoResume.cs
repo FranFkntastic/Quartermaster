@@ -94,7 +94,9 @@ internal sealed class CourierAutoResume
         "ListOnArrivalTimedOut",          // the listing pass was stopped at its deadline
         "ListOnArrivalDeadline",          // the listing pass outran its deadline and may still be ending
         "ListOnArrivalNotStarted",        // the market run could not start (review pending, busy or unsaved state)
-        "ListOnArrivalPlanChanged",       // the Listing Plan changed or was deleted during the supply leg
+        "ListOnArrivalPlanChanged",       // the Listing Plan was deleted, or no longer lists the delivered item on the destination
+        "ListOnArrivalStalled",           // a pass listed nothing because of a named limit (retainer listing slots full, ...)
+        "ListOnArrivalSatisfied",         // the destination's listings are full; the rest was not handed in
         "ListOnArrivalUnavailable",       // no listing pass is wired on this client
         // Hand-off, settlement and trade-record evidence that does not settle (the pane labels these mismatch/unverified).
         "ManifestDeltaMismatch",          // bag deltas differ from the manifest

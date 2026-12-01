@@ -497,6 +497,11 @@ public sealed class MultiCharacterMarketRunExecutor
                 ? refused.Length == 0 ? status : $"{status}. {refused}"
                 : refused.Length == 0 ? "The courier cannot start this supply leg." : refused);
         }
+        // Listing on arrival is a market run on each destination: one that cannot start is refused here, before anything
+        // is picked up, instead of failing the leg at its first hand-in.
+        if (!courierPlan.ListOnArrival.IsDefaultOrEmpty && (markets.PersistenceError ?? (markets.IsRunning ? "a market run is going"
+                : markets.Result?.RequiresAcknowledgement == true ? "the last market run needs review in Market first" : null)) is { } blocked)
+            throw Supply(record, "Refused", "Refused", $"The supply leg lists on arrival, and a market run cannot start: {blocked}.");
         var runId = Guid.NewGuid();
         record.CourierRun = runId;
         Status = $"Carrying supply: {courierPlan.Trips.Length} trip(s)";
