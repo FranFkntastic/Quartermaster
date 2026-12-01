@@ -803,13 +803,17 @@ public static class ListingPlanCatalog
 
     /// <summary>
     /// The plan's scope, each character once: the owner first, then the characters its enabled assignments list on in
-    /// plan order (<see cref="ParticipatingCharacters"/>), then the other characters added to it
-    /// (<see cref="ListingPlan.ScopeCharacters"/>) in their order. Every scope character's stock counts toward the plan.
+    /// plan order (<see cref="ParticipatingCharacters"/>), then characters whose assignments are all disabled (the
+    /// Market tab shows them in scope, locked by their slots), then the other characters added to it
+    /// (<see cref="ListingPlan.ScopeCharacters"/>) in their order. Every scope character's stock counts toward the plan;
+    /// only <see cref="ParticipatingCharacters"/> run.
     /// </summary>
     public static IReadOnlyList<OwnerScope> Scope(ListingPlan plan)
     {
         var scope = new List<OwnerScope> { plan.Owner };
-        foreach (var character in ParticipatingCharacters(plan).Concat(plan.ScopeCharacters.Where(c => c is { HasStableIdentity: true })))
+        foreach (var character in ParticipatingCharacters(plan)
+                     .Concat(plan.Assignments.Select(assignment => assignment.EffectiveOwner(plan.Owner)))
+                     .Concat(plan.ScopeCharacters.Where(c => c is { HasStableIdentity: true })))
             if (!scope.Any(known => SameCharacter(known, character)))
                 scope.Add(character);
         return scope;
