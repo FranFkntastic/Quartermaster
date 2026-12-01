@@ -821,7 +821,7 @@ public sealed class CourierSession
     {
         var parts = new List<string>();
         foreach (var group in refusals.GroupBy(refusal => refusal is { Code: "DestinationFull", SlotsNeeded: not null, FreeSlots: not null }
-                     ? (Full: true, Who: refusal.Destination?.ToUpperInvariant(), refusal.To)
+                     ? (Full: true, Who: refusal.To?.Character is null ? refusal.Destination?.ToUpperInvariant() : null, refusal.To)
                      : (Full: false, Who: (string?)null, To: (RefusalContainer?)null)))
         {
             if (!group.Key.Full || group.Count() == 1)

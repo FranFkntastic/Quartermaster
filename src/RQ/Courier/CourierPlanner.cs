@@ -327,7 +327,7 @@ public sealed record CourierVisit(OwnerScope Character, MeetingBell Bell, Immuta
     internal ImmutableArray<Shipment> Stays => [.. (Local.IsDefault ? [] : Local).Where(s => s.From != null && s.To == null)];
 }
 /// <summary>A container a refused move touched: a retainer, or the character's bags when <see cref="Retainer"/> is null.</summary>
-public sealed record RefusalContainer(ulong? Retainer);
+public sealed record RefusalContainer(ulong? Retainer, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ulong? Character = null);
 /// <summary>
 /// Why a courier line cannot run. The optional context says where and by how much, so the refusal can name the container
 /// and the tripped limit; refusals journaled before it was recorded carry none.
@@ -468,7 +468,7 @@ public static class CourierPlanner
             {
                 code = "DestinationUnknown";
                 dstName = unseen.Character.CharacterName;
-                toSpot = new(unseen.Retainer);
+                toSpot = new(unseen.Retainer, unseen.Character.LocalContentId);
             }
             var lineStacks = new List<(List<Shipment> Group, Shipment Stack)>();
             var lineUnique = new List<(ulong?, uint)>();
@@ -488,7 +488,7 @@ public static class CourierPlanner
                 // Between containers of one character the owner withdraws and deposits itself: nothing is traded.
                 var local = Exact(src, dst);
                 (srcName, dstName) = (src.CharacterName, dst.CharacterName);
-                (fromSpot, toSpot) = (new(from.Retainer), new(to.Retainer));
+                (fromSpot, toSpot) = (new(from.Retainer, src.LocalContentId), new(to.Retainer, dst.LocalContentId));
                 var pickup = settings.Bells.GetValueOrDefault(src.LocalContentId ?? 0);
                 var drop = settings.Bells.GetValueOrDefault(dst.LocalContentId ?? 0);
                 // A local move involves no carrier: it needs none chosen, running or able to reach the character.
