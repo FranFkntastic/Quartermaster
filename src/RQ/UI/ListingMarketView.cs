@@ -5,6 +5,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Franthropy.Dalamud.AgentBridge;
+using Franthropy.Dalamud.UI.Tables;
 using Franthropy.FFXIV.Filtering;
 using RQ.Domain;
 using RQ.Interop;
@@ -14,7 +15,7 @@ using RQ.Runtime;
 namespace RQ.UI;
 
 // A display-only projection. Only DrawToolbar schedules reads; notifications never drive the game.
-internal sealed class ListingMarketView
+internal sealed partial class ListingMarketView
 {
     /// <summary>One of your listed prices on a character, with the units listed at it.</summary>
     internal readonly record struct Rung(decimal Price, int Units);
@@ -42,16 +43,14 @@ internal sealed class ListingMarketView
     private long listingsRevision = -1, nextRead, oldest;
     private MarketPair[] pairs = [];
     private IReadOnlyList<ListingRetainerRow>? projected;
-    // The Market cell the Terracing panel shows: a character's item, kept across market refreshes while it is still listed.
-    private (ulong Who, MarketPair Pair)? selected;
-    private Figure? selectedFigure;
+    // Each character's verdict per item (its Floor judged on the board), the worst of them per item, and the slots each
+    // item is listed on across the plan's characters.
+    private readonly Dictionary<(ulong, MarketPair), Figure> figures = [];
+    private readonly Dictionary<MarketPair, Figure> worst = [];
+    private readonly Dictionary<ItemKey, (string Name, int Slots)> listedItems = [];
     private int rebuilds;
     private ItemState? itemState;
-    private ItemPreview? preview;
     private string homeWorld = "";
-    private string input = "";
-    // Listed unit prices per (retainer, item), for the item card's reprice count.
-    private readonly Dictionary<(ulong, MarketPair), List<int>> observed = [];
     private readonly TerraceEditor itemEditor = new("item", planLevel: false);
     internal AgentBridgeUiReviewRegistry? Registry { get; set; }
     private sealed record Interest(string? Scope, HashSet<uint> Ids);
@@ -230,7 +229,7 @@ internal sealed class ListingMarketView
 
     private void Rebuild(QuartermasterRuntimeSnapshot runtime, IReadOnlyList<ListingRetainerRow> rows)
     {
-        slots.Clear(); summaries.Clear(); aggregate.Clear(); observed.Clear();
+        slots.Clear(); summaries.Clear(); aggregate.Clear(); figures.Clear(); worst.Clear(); listedItems.Clear();
         var own = runtime.Retainers.Values.Select(r => r.RetainerName + "@" + r.Owner.HomeWorldName)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         // Every character of the plan is the user's own storefront: its listings are never competitors, under any scope.
@@ -248,15 +247,16 @@ internal sealed class ListingMarketView
             var who = Who(row.Character ?? runtime.Owner);
             foreach (var slot in row.Slots)
             {
-                if (slot.Listing is not { UnitPrice.IsKnown: true } listing || !seen.Add(listing)) continue;
-                var pair = Pair(listing);
+                if (slot.Listing is not { } listed || !seen.Add(listed)) continue;
+                var item = new ItemKey(listed.ItemId, ListingRetainerProjection.Quality(listed));
+                listedItems[item] = (listed.ItemName, listedItems.GetValueOrDefault(item).Slots + 1);
+                if (!listed.UnitPrice.IsKnown) continue;
+                var pair = Pair(listed);
                 if (!ladders.TryGetValue((who, pair), out var ladder)) ladders[(who, pair)] = ladder = [];
-                ladder[listing.UnitPrice.Value] = ladder.GetValueOrDefault(listing.UnitPrice.Value) + listing.Quantity;
-                if (!observed.TryGetValue((row.RetainerId, pair), out var prices)) observed[(row.RetainerId, pair)] = prices = [];
-                prices.Add((int)Math.Min(listing.UnitPrice.Value, int.MaxValue));
+                ladder[listed.UnitPrice.Value] = ladder.GetValueOrDefault(listed.UnitPrice.Value) + listed.Quantity;
             }
         }
-        var verdicts = new Dictionary<(ulong, MarketPair), Figure>();
+        var verdicts = figures;
         Figure Verdict(ulong who, MarketPair pair, ListingRow mine, string home)
         {
             if (verdicts.TryGetValue((who, pair), out var known)) return known;
@@ -328,98 +328,119 @@ internal sealed class ListingMarketView
             }
             summaries[row.RetainerId] = worst;
         }
+        foreach (var ((_, pair), figure) in figures)
+            if (!worst.TryGetValue(pair, out var known) || figure.Sort.CompareTo(known.Sort) < 0) worst[pair] = figure;
         rebuilds++;
-        // The selection follows the rebuilt figures and clears once its item is no longer listed on that character.
-        selectedFigure = selected is { } pick && verdicts.TryGetValue(pick, out var current) ? current : null;
-        if (selectedFigure is null) selected = null;
     }
 
     internal Figure? Summary(ListingRetainerRow r) => summaries.GetValueOrDefault(r.RetainerId);
     internal Figure? Slot(ListingSlotView s) => slots.GetValueOrDefault(s);
-    internal void DrawSlot(ListingSlotView s) => DrawCell(Slot(s), null, null);
+    internal void DrawSlot(ListingSlotView s) =>
+        DrawCell(Slot(s), null, null, $"slot:{s.Key.Source}:{s.Key.AssignmentId:N}:{s.Key.Index}");
     internal void DrawSummary(ListingRetainerRow r, Action expand) =>
-        DrawCell(Summary(r), aggregate.Contains(r.RetainerId) ? expand : null, $"quartermaster.listings.market.retainer.{r.RetainerId}");
-    private void DrawCell(Figure? f, Action? expand, string? bridgeId)
+        DrawCell(Summary(r), aggregate.Contains(r.RetainerId) ? expand : null, $"quartermaster.listings.market.retainer.{r.RetainerId}",
+            $"retainer:{r.RetainerId}");
+
+    /// <summary>
+    /// A Market cell: the whole cell is the click target (hover lit), focusing its item in the Terracing panel; the cell
+    /// of the focused item carries an outline.
+    /// </summary>
+    private void DrawCell(Figure? f, Action? expand, string? bridgeId, string id)
     {
         if (f == null) return;
-        ImGui.BeginGroup();
-        ImGui.TextColored(QuartermasterPalette.Tone(f.Tone), f.Text);
-        if (f.Note is { } note)
-        {
-            ImGui.SameLine(0, 4);
-            ImGui.TextColored(QuartermasterPalette.Info, note);
-        }
-        ImGui.EndGroup();
+        var s = ImGuiHelpers.GlobalScale;
+        var origin = ImGui.GetCursorScreenPos();
+        var size = new Vector2(Math.Max(1, ImGui.GetContentRegionAvail().X), ImGui.GetTextLineHeightWithSpacing());
         void Open()
         {
             expand?.Invoke();
-            Select(f);
+            Focus(f);
         }
-        if (ImGui.IsItemClicked()) Open();
+        ImGui.PushID(id);
+        if (ImGui.InvisibleButton("##market-cell", size)) Open();
+        ImGui.PopID();
+        var hovered = ImGui.IsItemHovered();
         if (bridgeId is not null && f.Mine.UnitPrice.IsKnown)
-            Registry?.RegisterLastItem(bridgeId, $"Select {f.Mine.ItemName} in the Terracing panel (opens it)",
-                AgentBridgeUiControlKind.Reveal, true, IsSelected(f), f.Note is null ? f.Text : $"{f.Text} {f.Note}", Open);
-        if (ImGui.IsItemHovered())
+            Registry?.RegisterLastItem(bridgeId, $"Focus {f.Mine.ItemName} in the Terracing panel (opens it)",
+                AgentBridgeUiControlKind.Reveal, true, IsFocused(f), f.Note is null ? f.Text : $"{f.Text} {f.Note}", Open);
+        if (hovered)
         {
+            ImGui.TableSetBgColor(ImGuiTableBgTarget.CellBg, ImGui.GetColorU32(ImGuiCol.HeaderHovered));
             if (f.Reason != null) ImGui.SetTooltip(f.Reason);
             else if (f.Mine.UnitPrice.IsKnown)
             {
                 // The game theme's translucent popup background lets the panes behind bleed through the ladder.
                 ImGui.SetNextWindowBgAlpha(1f);
                 ImGui.BeginTooltip();
-                DrawLadder(f, f.Mine, 0);
+                DrawLadderTooltip(f);
                 ImGui.EndTooltip();
             }
+        }
+        if (f.Mine.UnitPrice.IsKnown && IsFocused(f))
+        {
+            // The outline hugs the cell, padding included; drawn unclipped so its edges survive the column's clip rect.
+            var pad = ImGui.GetStyle().CellPadding;
+            var draw = ImGui.GetWindowDrawList();
+            draw.PushClipRectFullScreen();
+            draw.AddRect(origin - pad + new Vector2(1, 1), origin + size + new Vector2(pad.X - 1, pad.Y - (2 * s)),
+                ImGui.GetColorU32(QuartermasterPalette.Run), ImGui.GetStyle().FrameRounding, ImDrawFlags.None, 1.5f * s);
+            draw.PopClipRect();
+        }
+        ImGui.SetCursorScreenPos(origin);
+        ImGui.TextColored(QuartermasterPalette.Tone(f.Tone), f.Text);
+        if (f.Note is { } note)
+        {
+            ImGui.SameLine(0, 4);
+            ImGui.TextColored(QuartermasterPalette.Info, note);
         }
         if (f.Timestamp is > 0 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - f.Timestamp > 600000)
         { ImGui.SameLine(); ImGui.TextDisabled(Age(f.Timestamp.Value)); }
     }
 
-    /// <summary>
-    /// Shared by the hover tooltip and the Terracing panel's item card: competitors in price order with every one of your
-    /// terraces on that character interleaved (blue), a competitor at one of your prices above it; up to eleven at or under
-    /// your Floor, up to eleven inside your span, and up to two above your top terrace. With a <paramref name="width"/> it
-    /// is the card's ladder: no title line, your rows on a subtle fill with their terrace as a chip.
-    /// </summary>
-    private void DrawLadder(Figure f, ListingRow mine, float width)
+    // Identical competing listings (same unit price, world and seller) read as one line with their summed count.
+    private readonly Dictionary<Figure, MarketListing[]> collapsed = new(ReferenceEqualityComparer.Instance);
+
+    private MarketListing[] Collapsed(Figure f)
     {
+        if (collapsed.TryGetValue(f, out var known)) return known;
+        if (collapsed.Count > 256) collapsed.Clear();
+        return collapsed[f] = f.Competitors
+            .GroupBy(l => (l.PricePerUnit, l.WorldName, l.RetainerName))
+            .Select(g => g.First() with { Quantity = g.Sum(l => l.Quantity) })
+            .OrderBy(l => l.PricePerUnit).ToArray();
+    }
+
+    private bool WorldColumn => snapshot?.Scopes.FirstOrDefault(s => s.Key == snapshot.Key)?.Kind != "world";
+
+    /// <summary>
+    /// The Market cell's hover ladder: competitors in price order (identical ones collapsed) with every one of your terraces
+    /// on that character interleaved (blue), a competitor at one of your prices above it; up to eleven at or under your
+    /// Floor, up to eleven inside your span, and up to two above your top terrace.
+    /// </summary>
+    private void DrawLadderTooltip(Figure f)
+    {
+        var mine = f.Mine;
         var pair = Pair(mine);
-        var card = width > 0;
-        if (!card)
-        {
-            var age = f.Timestamp is > 0 ? " · " + Age(f.Timestamp.Value) + " ago" : "";
-            ImGui.TextDisabled($"{mine.ItemName} {(pair.Hq ? "HQ" : "NQ")} · {snapshot?.Label}{age}");
-        }
-        var world = snapshot?.Scopes.FirstOrDefault(s => s.Key == snapshot.Key)?.Kind != "world";
-        if (!ImGui.BeginTable("ladder", world ? 4 : 3, card ? ImGuiTableFlags.SizingFixedFit : ImGuiTableFlags.None,
-                card ? new Vector2(width, 0) : Vector2.Zero)) return;
-        if (card)
-        {
-            ImGui.TableSetupColumn("price", ImGuiTableColumnFlags.WidthFixed);
-            ImGui.TableSetupColumn("qty", ImGuiTableColumnFlags.WidthFixed);
-            if (world) ImGui.TableSetupColumn("world", ImGuiTableColumnFlags.WidthFixed);
-            ImGui.TableSetupColumn("who", ImGuiTableColumnFlags.WidthStretch);
-        }
-        void Price(string price)
-        {
-            ImGui.TableNextColumn();
-            if (card) ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, ImGui.GetContentRegionAvail().X - ImGui.CalcTextSize(price).X));
-            ImGui.TextUnformatted(price);
-        }
+        var age = f.Timestamp is > 0 ? " · " + Age(f.Timestamp.Value) + " ago" : "";
+        ImGui.TextDisabled($"{mine.ItemName} {(pair.Hq ? "HQ" : "NQ")} · {snapshot?.Label}{age}");
+        var world = WorldColumn;
+        if (!ImGui.BeginTable("ladder", world ? 4 : 3, ImGuiTableFlags.None)) return;
         void Row(string price, string qty, string where, string who)
         {
-            ImGui.TableNextRow(); Price(price);
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn(); ImGui.TextUnformatted(price);
             ImGui.TableNextColumn(); ImGui.TextUnformatted(qty);
             if (world) { ImGui.TableNextColumn(); ImGui.TextUnformatted(where); }
             ImGui.TableNextColumn(); ImGui.TextUnformatted(who);
         }
         void Competitor(MarketListing l) => Row($"{l.PricePerUnit:N0}", $"×{l.Quantity}", l.WorldName, l.RetainerName);
+        var competitors = Collapsed(f);
         Rung[] yours = f.Yours is { Length: > 0 } rungs ? rungs : [new Rung(mine.UnitPrice.Value, mine.Quantity)];
         var terraced = yours.Length > 1;
         var floor = yours[0].Price;
         var top = yours[^1].Price;
-        var below = f.Competitors.Where(l => l.PricePerUnit <= floor).Take(11).ToArray();
-        var inside = terraced ? f.Competitors.Where(l => l.PricePerUnit > floor && l.PricePerUnit <= top).ToArray() : [];
+        var below = competitors.Where(l => l.PricePerUnit <= floor).Take(11).ToArray();
+        var inside = terraced ? competitors.Where(l => l.PricePerUnit > floor && l.PricePerUnit <= top).ToArray() : [];
         var hidden = Math.Max(0, inside.Length - 11);
         var queue = below.Concat(inside.Take(11)).ToArray();
         var next = 0;
@@ -438,18 +459,84 @@ internal sealed class ListingMarketView
             }
             ImGui.PushStyleColor(ImGuiCol.Text, QuartermasterPalette.Info);
             // A flat item keeps today's per-listing quantity; a terrace shows the units it holds.
-            var qty = $"×{(terraced ? yours[t].Units : mine.Quantity)}";
-            if (!card) Row($"{yours[t].Price:N0}", qty, home, terraced ? $"yours · T{t + 1}" : "yours");
-            else
-            {
-                Row($"{yours[t].Price:N0}", qty, home, "yours");
-                ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(QuartermasterPalette.Run with { W = .11f }));
-                if (terraced) Chip($"T{t + 1}");
-            }
+            Row($"{yours[t].Price:N0}", $"×{(terraced ? yours[t].Units : mine.Quantity)}", home, terraced ? $"yours · T{t + 1}" : "yours");
             ImGui.PopStyleColor();
         }
-        foreach (var l in f.Competitors.Where(l => l.PricePerUnit > top).Take(terraced ? 2 : Math.Min(2, 11 - below.Length)))
+        foreach (var l in competitors.Where(l => l.PricePerUnit > top).Take(terraced ? 2 : Math.Min(2, 11 - below.Length)))
             Competitor(l);
+        ImGui.EndTable();
+    }
+
+    /// <summary>One line of the Board card's ladder: a (collapsed) competitor, or one of your terraces (1-based).</summary>
+    private readonly record struct LadderLine(MarketListing? Them, int Terrace);
+
+    /// <summary>How many ladder lines the Board card shows before it scrolls: the half line hints at more.</summary>
+    private const float LadderVisibleLines = 7.5f;
+    private const float LadderCustomLines = 3.5f;
+
+    /// <summary>
+    /// The Board card's ladder, <paramref name="width"/> wide: every competitor in price order (identical ones collapsed,
+    /// those under your Floor in amber) with your terraces interleaved on a subtle fill and their terrace as a chip.
+    /// Scrolls past <see cref="LadderVisibleLines"/> lines.
+    /// </summary>
+    private void DrawBoardLadder(Figure f, float width, float maxLines)
+    {
+        var mine = f.Mine;
+        var competitors = Collapsed(f);
+        Rung[] yours = f.Yours is { Length: > 0 } rungs ? rungs : [new Rung(mine.UnitPrice.Value, mine.Quantity)];
+        var terraced = yours.Length > 1;
+        var floor = yours[0].Price;
+        var lines = new List<LadderLine>(competitors.Length + yours.Length);
+        var next = 0;
+        for (var t = 0; t < yours.Length; t++)
+        {
+            while (next < competitors.Length && competitors[next].PricePerUnit <= yours[t].Price) lines.Add(new(competitors[next++], 0));
+            lines.Add(new(null, t + 1));
+        }
+        while (next < competitors.Length) lines.Add(new(competitors[next++], 0));
+
+        var s = ImGuiHelpers.GlobalScale;
+        var world = WorldColumn;
+        var row = ImGui.GetTextLineHeight() + (2 * ImGui.GetStyle().CellPadding.Y);
+        var shown = lines.Count > maxLines ? maxLines : lines.Count;
+        if (!ImGui.BeginTable("board-ladder", world ? 4 : 3, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.ScrollY,
+                new Vector2(width, (shown * row) + (2 * s)))) return;
+        ImGui.TableSetupColumn("price", ImGuiTableColumnFlags.WidthFixed);
+        ImGui.TableSetupColumn("qty", ImGuiTableColumnFlags.WidthFixed);
+        if (world) ImGui.TableSetupColumn("world", ImGuiTableColumnFlags.WidthFixed);
+        ImGui.TableSetupColumn("who", ImGuiTableColumnFlags.WidthStretch);
+        var home = f.Home ?? homeWorld;
+        DalamudVirtualizedRows.Draw(lines, (line, _) =>
+        {
+            ImGui.TableNextRow();
+            var them = line.Them;
+            var price = them is null ? yours[line.Terrace - 1].Price : them.PricePerUnit;
+            if (them is null)
+            {
+                ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(QuartermasterPalette.Run with { W = .11f }));
+                ImGui.PushStyleColor(ImGuiCol.Text, QuartermasterPalette.Info);
+            }
+            ImGui.TableNextColumn();
+            var text = $"{price:N0}";
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, ImGui.GetContentRegionAvail().X - ImGui.CalcTextSize(text).X));
+            if (them is not null && price < floor) ImGui.TextColored(QuartermasterPalette.Amber, text);
+            else ImGui.TextUnformatted(text);
+            ImGui.TableNextColumn();
+            var qty = $"×{(them?.Quantity ?? (terraced ? yours[line.Terrace - 1].Units : mine.Quantity))}";
+            if (them is null) ImGui.TextUnformatted(qty); else ImGui.TextDisabled(qty);
+            if (world)
+            {
+                ImGui.TableNextColumn();
+                if (them is null) ImGui.TextUnformatted(home); else ImGui.TextDisabled(them.WorldName);
+            }
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(them?.RetainerName ?? "yours");
+            if (them is null)
+            {
+                if (terraced) Chip($"T{line.Terrace}");
+                ImGui.PopStyleColor();
+            }
+        });
         ImGui.EndTable();
     }
 
@@ -467,27 +554,21 @@ internal sealed class ListingMarketView
         draw.AddText(origin + new Vector2(pad, 0), ImGui.GetColorU32(QuartermasterPalette.Info), label);
     }
 
-    private bool IsSelected(Figure f) => selected == (f.Who, Pair(f.Mine));
+    /// <summary>Whether a Market cell shows the item focused in the Terracing panel.</summary>
+    private bool IsFocused(Figure f) => focused == new ItemKey(f.Mine.ItemId, ListingRetainerProjection.Quality(f.Mine));
 
-    /// <summary>Selects a Market cell's item for the Terracing panel and opens the panel.</summary>
-    private void Select(Figure f)
+    /// <summary>Focuses and selects a Market cell's item in the Terracing panel's item table and opens the panel.</summary>
+    private void Focus(Figure f)
     {
         if (!f.Mine.UnitPrice.IsKnown) return;
-        var key = (f.Who, Pair(f.Mine));
-        if (selected != key) input = "";
-        selected = key;
-        selectedFigure = f;
+        focusedWho = f.Who;
+        FocusRow(new ItemKey(f.Mine.ItemId, ListingRetainerProjection.Quality(f.Mine)), select: true, scroll: true);
         TerracingOpen = true;
     }
 
-    /// <summary>The draft-derived facts of the selected item, recomputed only when the draft changes.</summary>
-    private sealed record ItemState(ListingPlanDraft Draft, int Version, uint ItemId, ItemQualityPolicy Quality, int Count, int Current,
-        IReadOnlyList<(OwnerScope Character, TerraceCharacterSurface Surface)> Surfaces, int Largest, bool LayoutApplies,
-        bool Diverges, ListingItemTerraceOverride? Override, PriceTerraceSpec? Effective, bool PlanTerraced);
-
-    /// <summary>The selected item's preview at one Floor: each character's staircase, and what Set would change.</summary>
-    private sealed record ItemPreview(ItemState State, int Rebuilds, int Floor,
-        TerraceResolution Resolution, (string Name, PriceTerrace[] Steps)[] Characters, int High, int Reprice, int Listed, int Total);
+    /// <summary>The draft-derived facts of the focused item, recomputed only when the draft changes.</summary>
+    private sealed record ItemState(ListingPlanDraft Draft, int Version, uint ItemId, ItemQualityPolicy Quality, int Largest,
+        bool LayoutApplies, ListingItemTerraceOverride? Override);
 
     private ItemState State(uint itemId, ItemQualityPolicy quality)
     {
@@ -496,291 +577,9 @@ internal sealed class ListingMarketView
             known.ItemId == itemId && known.Quality == quality) return known;
         var surfaces = session.TerraceSurfaces(itemId, quality);
         return itemState = new ItemState(draft, session.Version, itemId, quality,
-            draft.Assignments.Where(a => a.ItemId == itemId && a.Quality == quality).Sum(a => a.ListingCount),
-            ListingPlanCatalog.ItemFloor(draft.Assignments, itemId, quality),
-            surfaces, surfaces.Count == 0 ? 0 : surfaces.Max(s => s.Surface.Slots),
+            surfaces.Count == 0 ? 0 : surfaces.Max(s => s.Surface.Slots),
             surfaces.Any(s => s.Surface.Retainers.Count(r => r.Slots > 0) > 1),
-            session.TerraceDiverges(itemId, quality), session.ItemTerrace(itemId, quality),
-            session.EffectiveTerrace(itemId, quality), draft.DefaultTerrace is { IsFlat: false });
-    }
-
-    private ItemPreview Preview(ItemState state, MarketPair pair, int floor)
-    {
-        if (preview is { } known && ReferenceEquals(known.State, state) && known.Rebuilds == rebuilds && known.Floor == floor) return known;
-        var surfaces = state.Surfaces;
-        var resolution = PriceTerracePlanner.Resolve(floor, state.Effective, state.Largest);
-        var prices = PriceTerracePlanner.Materialize(floor, state.Effective, surfaces.Select(s => s.Surface).ToArray());
-        var characters = new List<(string, PriceTerrace[])>(surfaces.Count);
-        for (var c = 0; c < surfaces.Count; c++)
-        {
-            var steps = prices[c].SelectMany(r => r).GroupBy(p => p).OrderBy(g => g.Key)
-                .Select(g => new PriceTerrace(g.Key, g.Count())).ToArray();
-            if (steps.Length > 0) characters.Add((surfaces[c].Character.CharacterName, steps));
-        }
-        var high = prices.SelectMany(c => c).SelectMany(r => r).DefaultIfEmpty(floor).Max();
-        // What Set would change against what is listed now: per retainer, listed slots whose price is not among its targets.
-        int reprice = 0, listed = 0;
-        for (var c = 0; c < surfaces.Count; c++)
-            for (var r = 0; r < surfaces[c].Surface.Retainers.Count; r++)
-            {
-                var listedPrices = observed.GetValueOrDefault((surfaces[c].Surface.Retainers[r].RetainerId, pair)) ?? [];
-                var target = prices[c][r].GroupBy(p => p).ToDictionary(g => g.Key, g => g.Count());
-                var matches = listedPrices.GroupBy(p => p).Sum(g => Math.Min(g.Count(), target.GetValueOrDefault(g.Key)));
-                listed += listedPrices.Count;
-                reprice += Math.Min(listedPrices.Count, prices[c][r].Length) - matches;
-            }
-        return preview = new ItemPreview(state, rebuilds, floor, resolution, [.. characters], high,
-            reprice, listed, surfaces.Sum(s => s.Surface.Slots));
-    }
-
-    /// <summary>Whether the selected item's Profile is Custom: its card then carries the Custom fields column.</summary>
-    internal bool SelectedCustom => selectedFigure is { } f && session.Draft is not null &&
-        State(Pair(f.Mine).ItemId, ListingRetainerProjection.Quality(f.Mine)).Override?.Spec is not null;
-
-    // The item card's columns in ems: the ladder column's least width, and the narrowest Custom and staircase columns.
-    private const float LadderColumnEm = 21, CustomColumnEm = 15, ChartColumnEm = 11;
-    private static float FloorInputWidth => 96 * ImGuiHelpers.GlobalScale;
-
-    /// <summary>The ladder column's width, widened when the Floor or Profile row beneath the ladder needs more.</summary>
-    private static float LadderColumnWidth(int slots)
-    {
-        var style = ImGui.GetStyle();
-        var label = Math.Max(ImGui.CalcTextSize($"Floor ({slots} slots)").X, ImGui.CalcTextSize($"All {slots} slots").X);
-        var floorRow = label + FloorInputWidth + ImGui.CalcTextSize("Set").X + (style.FramePadding.X * 2) + (style.ItemSpacing.X * 2);
-        var profileRow = ImGui.CalcTextSize("Profile").X + (8 * ImGuiHelpers.GlobalScale) +
-            TerraceEditor.SegmentWidth(["Plan default", "Custom", "Flat"]);
-        return Math.Max(LadderColumnEm * ImGui.GetFontSize(), Math.Max(floorRow, profileRow));
-    }
-
-    /// <summary>The narrowest item card body that still lays its columns side by side; 0 without a selection.</summary>
-    internal float ItemCardMinWidth()
-    {
-        if (selectedFigure is not { } f || session.Draft is null) return 0;
-        var em = ImGui.GetFontSize();
-        var state = State(Pair(f.Mine).ItemId, ListingRetainerProjection.Quality(f.Mine));
-        return LadderColumnWidth(state.Count) + em + (state.Override?.Spec is not null ? (CustomColumnEm + 1) * em : 0) +
-            (ChartColumnEm * em);
-    }
-
-    /// <summary>
-    /// The Terracing panel's item card body: the selected item's header, then its ladder with the Floor, Set and Profile
-    /// beneath, the Custom fields and curve (Custom only), and each character's staircase with what Set would change.
-    /// Those sit side by side as columns when <paramref name="width"/> allows, else stack. Empty without a selection.
-    /// </summary>
-    /// <summary>The item card's height before its staircase column stretches to a shared card height; 0 when it doesn't stretch.</summary>
-    internal float SelectedNaturalHeight { get; private set; }
-
-    internal void DrawSelectedItem(float width, float pinBottom = 0)
-    {
-        SelectedNaturalHeight = 0;
-        var cardTop = ImGui.GetCursorScreenPos().Y;
-        if (selectedFigure is not { } f || session.Draft is null)
-        {
-            ImGui.TextDisabled("Select a Market cell");
-            return;
-        }
-        var s = ImGuiHelpers.GlobalScale;
-        var listed = f.Mine;
-        var pair = Pair(listed);
-        var age = f.Timestamp is > 0 ? Age(f.Timestamp.Value) + " ago" : null;
-        TerraceEditor.CardHeader($"{listed.ItemName} {(pair.Hq ? "HQ" : "NQ")}",
-            string.Join(" · ", new[] { snapshot?.Label, age }.Where(p => !string.IsNullOrEmpty(p))), width);
-        ImGui.Dummy(new Vector2(0, 2 * s));
-
-        var itemId = pair.ItemId;
-        var quality = ListingRetainerProjection.Quality(listed);
-        var state = State(itemId, quality);
-        var em = ImGui.GetFontSize();
-        var custom = state.Override?.Spec is not null;
-        var ladderWidth = LadderColumnWidth(state.Count);
-        var columns = width >= ladderWidth + em + (custom ? (CustomColumnEm + 1) * em : 0) + (ChartColumnEm * em);
-        if (!columns) ladderWidth = width;
-        var top = ImGui.GetCursorScreenPos();
-        if (columns) ImGui.BeginGroup();
-        DrawLadder(f, listed, ladderWidth);
-
-        var typed = ListingPlanInput.Commit(input, ListingPlanInput.MaxUnitPrice);
-        // Previews follow what is typed; an empty input means the item's current Floor.
-        var floor = typed > 0 ? typed : state.Current > 0 ? state.Current : (int)Math.Clamp(listed.UnitPrice.Value, 1, ListingPlanInput.MaxUnitPrice);
-        var terraced = !PriceTerracePlanner.Resolve(floor, state.Effective, state.Largest).IsFlat;
-        Divider(ladderWidth);
-        // An item the plan holds no slots of has no price to set, only its terracing profile to choose ahead of time.
-        if (state.Count > 0)
-        {
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextDisabled(terraced ? $"Floor ({state.Count} slots)" : $"All {state.Count} slots");
-            ImGui.SameLine();
-            ImGui.SetNextItemWidth(FloorInputWidth);
-            var enter = ImGui.InputTextWithHint("##all-slots-price", state.Current > 0 ? state.Current.ToString("N0") : string.Empty, ref input, 16,
-                ImGuiInputTextFlags.EnterReturnsTrue);
-            Registry?.RegisterLastAction("quartermaster.listings.market.floor", "Floor price to Set for this item (gil); empty uses the current Floor",
-                AgentBridgeUiControlKind.Input, true, false, input,
-                new AgentBridgeActionArgumentSchema([new("price", AgentBridgeActionArgumentKind.Integer, Required: false, Minimum: 1, Maximum: ListingPlanInput.MaxUnitPrice)]),
-                arguments =>
-                {
-                    var value = arguments is { ValueKind: JsonValueKind.Object } a && a.TryGetProperty("price", out var p) && p.TryGetInt32(out var v)
-                        ? Math.Clamp(v, 1, ListingPlanInput.MaxUnitPrice) : 0;
-                    input = value > 0 ? value.ToString(CultureInfo.InvariantCulture) : string.Empty;
-                    return AgentBridgeUiActionResult.Ok(value == 0 ? "Floor input cleared." : $"Floor input is {value:N0}.");
-                });
-            ImGui.SameLine();
-            var set = UiLayout.PrimaryButton("Set##item-floor-set");
-            int Apply()
-            {
-                var value = ListingPlanInput.Commit(input, ListingPlanInput.MaxUnitPrice) is > 0 and var v ? v
-                    : ListingPlanCatalog.ItemFloor(session.Draft?.Assignments ?? [], itemId, quality);
-                // Every character's slots of the item move together: the Floor and, when terraced, the staircase above it.
-                var changed = value > 0 ? session.SetItemFloorWithTerrace(itemId, quality, value) : -1;
-                if (changed >= 0) input = string.Empty;
-                return changed;
-            }
-            Registry?.RegisterLastAction("quartermaster.listings.market.set", "Set the item's Floor and write its terraced prices into the plan",
-                AgentBridgeUiControlKind.Button, true, false, floor.ToString("N0"), null,
-                _ => Apply() is >= 0 and var changed ? AgentBridgeUiActionResult.Ok($"{changed} slot prices changed.")
-                    : AgentBridgeUiActionResult.Fail("No Floor to set."));
-            if (enter || set)
-            {
-                Apply();
-                state = State(itemId, quality);
-                floor = state.Current > 0 ? state.Current : floor;
-            }
-        }
-
-        string[] options = state.PlanTerraced ? ["Plan default", "Custom", "Flat"] : ["Flat", "Custom"];
-        var over = state.Override;
-        var choice = over?.Spec is not null ? "Custom" : over?.ForceFlat == true || !state.PlanTerraced ? "Flat" : "Plan default";
-        void Choose(string option)
-        {
-            switch (option)
-            {
-                case "Custom":
-                    if (session.ItemTerrace(itemId, quality)?.Spec is null)
-                        session.SetItemTerraceOverride(itemId, quality, session.Draft?.DefaultTerrace?.Copy() ?? new PriceTerraceSpec());
-                    break;
-                case "Flat":
-                    // Flat under a Flat plan default is simply inheriting it.
-                    session.SetItemTerraceOverride(itemId, quality, null, forceFlat: session.Draft?.DefaultTerrace is { IsFlat: false });
-                    break;
-                default:
-                    session.SetItemTerraceOverride(itemId, quality, null);
-                    break;
-            }
-        }
-        ImGui.Dummy(new Vector2(0, 2 * s));
-        TerraceEditor.RowLabel("Profile", ladderWidth, TerraceEditor.SegmentWidth(options));
-        if (TerraceEditor.Segment("terrace-profile", options, Array.IndexOf(options, choice)) is { } chosen) Choose(options[chosen]);
-        Registry?.RegisterLastAction("quartermaster.listings.market.terrace-profile", "How this item terraces",
-            AgentBridgeUiControlKind.Select, true, false, string.Join(" | ", options.Select(o => o == choice ? $"[{o}]" : o)),
-            new AgentBridgeActionArgumentSchema([new("profile", AgentBridgeActionArgumentKind.Enum, AllowedValues: options)]),
-            arguments =>
-            {
-                var name = arguments is { ValueKind: JsonValueKind.Object } a && a.TryGetProperty("profile", out var p) ? p.GetString() : null;
-                if (options.FirstOrDefault(o => string.Equals(o, name, StringComparison.OrdinalIgnoreCase)) is not { } option)
-                    return AgentBridgeUiActionResult.Fail($"Profile is one of {string.Join(", ", options)}.");
-                Choose(option);
-                return AgentBridgeUiActionResult.Ok($"{option} chosen; Set writes it into the plan.");
-            });
-
-        var bottom = top.Y;
-        if (columns)
-        {
-            ImGui.EndGroup();
-            bottom = ImGui.GetItemRectMax().Y;
-        }
-        // The Custom and staircase columns share what the ladder column leaves, evenly.
-        var rest = width - ladderWidth - em;
-        var customWidth = columns && custom ? MathF.Floor((rest - em) / 2) : width;
-        var chartWidth = columns ? rest - (custom ? customWidth + em : 0) : width;
-
-        state = State(itemId, quality);
-        // A Profile switched this frame gains or loses its Custom column on the next.
-        if (state.Override?.Spec is { } customSpec && (!columns || custom))
-        {
-            itemEditor.Sync((itemId, quality), customSpec, spec => session.SetItemTerraceOverride(itemId, quality, spec), floor, state.Largest);
-            if (columns)
-            {
-                ImGui.SetCursorScreenPos(new Vector2(top.X + ladderWidth + em, top.Y));
-                ImGui.BeginGroup();
-            }
-            else ImGui.Dummy(new Vector2(0, 2 * s));
-            itemEditor.DrawFields(Registry, customWidth);
-            var n = itemEditor.Resolution.Terraces;
-            itemEditor.DrawShape(n, state.Largest, customWidth, Registry);
-            if (n > 1) itemEditor.DrawRoundingAndLayout(state.LayoutApplies, customWidth, Registry);
-            if (columns)
-            {
-                ImGui.EndGroup();
-                bottom = Math.Max(bottom, ImGui.GetItemRectMax().Y);
-            }
-            state = State(itemId, quality);
-        }
-        if (state.Surfaces.Count == 0) return;
-        var view = Preview(state, pair, floor);
-        if (columns)
-        {
-            var stair = DrawStairColumn(view, floor, new Vector2(top.X + width - chartWidth, top.Y), chartWidth, Math.Max(bottom, pinBottom) - top.Y);
-            SelectedNaturalHeight = Math.Max(bottom, top.Y + stair) - cardTop + (2 * TerraceEditor.CardPadding.Y);
-            return;
-        }
-        if (!view.Resolution.IsFlat)
-            foreach (var (name, steps) in view.Characters)
-            {
-                ImGui.Dummy(new Vector2(0, 2 * s));
-                if (view.Characters.Length > 1) ImGui.TextDisabled(name);
-                TerraceEditor.DrawStairChart(steps, floor, view.High, width);
-                TerraceEditor.DrawStepsText(steps, true, width, ImGui.GetStyle().Colors[(int)ImGuiCol.Text]);
-            }
-        if (view.Listed == 0) return;
-        if (view.Reprice == 0) ImGui.TextColored(QuartermasterPalette.Green, $"Matches all {view.Listed} listed slots");
-        else ImGui.TextColored(QuartermasterPalette.Info, $"Reprices {view.Reprice} of {view.Total} slots");
-    }
-
-    /// <summary>
-    /// The item card's staircase column: one inset panel at <paramref name="origin"/> holding each character's chart and
-    /// steps, then what Set would change, at least <paramref name="minHeight"/> tall. A lone chart grows to fill it.
-    /// </summary>
-    private static float DrawStairColumn(ItemPreview view, int floor, Vector2 origin, float width, float minHeight)
-    {
-        var s = ImGuiHelpers.GlobalScale;
-        var charts = view.Resolution.IsFlat ? [] : view.Characters;
-        if (charts.Length == 0 && view.Listed == 0) return 0;
-        var pad = new Vector2(8 * s, 6 * s);
-        var inner = width - (2 * pad.X);
-        var line = ImGui.GetTextLineHeight();
-        var spacing = ImGui.GetStyle().ItemSpacing.Y;
-        var named = charts.Length > 1;
-        var chart = TerraceEditor.StairChartHeight;
-        // The same item heights and spacings the flow below lays out.
-        var natural = -spacing + (view.Listed > 0 ? line + spacing : 0);
-        foreach (var (_, steps) in charts)
-        {
-            var lines = TerraceEditor.StepsTextLines(steps, true, inner);
-            natural += (named ? line + spacing : 0) + chart + spacing + (lines * (line + spacing));
-        }
-        natural = Math.Max(0, natural);
-        var height = Math.Max(minHeight, natural + (2 * pad.Y));
-        if (charts.Length == 1) chart += height - (2 * pad.Y) - natural;
-        var draw = ImGui.GetWindowDrawList();
-        var rounding = ImGui.GetStyle().FrameRounding;
-        draw.AddRectFilled(origin, origin + new Vector2(width, height), TerraceEditor.InsetBg, rounding);
-        draw.AddRect(origin, origin + new Vector2(width, height), TerraceEditor.InsetBorder, rounding);
-        ImGui.SetCursorScreenPos(origin + pad);
-        ImGui.BeginGroup();
-        foreach (var (name, steps) in charts)
-        {
-            if (named) ImGui.TextDisabled(name);
-            TerraceEditor.DrawStairChart(steps, floor, view.High, inner, chart, framed: false);
-            TerraceEditor.DrawStepsText(steps, true, inner, ImGui.GetStyle().Colors[(int)ImGuiCol.Text]);
-        }
-        if (view.Listed > 0)
-        {
-            if (view.Reprice == 0) ImGui.TextColored(QuartermasterPalette.Green, $"Matches all {view.Listed} listed slots");
-            else ImGui.TextColored(QuartermasterPalette.Info, $"Reprices {view.Reprice} of {view.Total} slots");
-        }
-        ImGui.EndGroup();
-        ImGui.SetCursorScreenPos(origin);
-        ImGui.Dummy(new Vector2(width, height));
-        return natural + (2 * pad.Y);
+            session.ItemTerrace(itemId, quality));
     }
 
     /// <summary>A thin rule across a card's inner width.</summary>

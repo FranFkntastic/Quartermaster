@@ -94,7 +94,7 @@ internal sealed class ListingWorkspace
     private float terracePanelContent;
     private PlanTerraceFacts? planTerraceFacts;
     private sealed record PlanTerraceFacts(ListingPlanDraft Draft, int Version, IReadOnlyList<(string Name, int Floor, int Slots)> Samples,
-        int Inheriting, bool ApplyChanges, bool LayoutApplies);
+        bool LayoutApplies);
     private bool TerracingOpen
     {
         get => Market?.TerracingOpen ?? false;
@@ -528,10 +528,7 @@ internal sealed class ListingWorkspace
     private PlanTerraceFacts PlanFacts(ListingPlanDraft draft)
     {
         if (planTerraceFacts is { } known && ReferenceEquals(known.Draft, draft) && known.Version == session.Version) return known;
-        var inheriting = session.InheritingItems();
-        // Apply shows only when it would change a price: an inheriting item whose slots differ from the default at its Floor.
-        return planTerraceFacts = new PlanTerraceFacts(draft, session.Version, TerraceSamples(draft), inheriting.Count,
-            inheriting.Any(key => session.TerraceDiverges(key.ItemId, key.Quality)), LayoutApplies(draft));
+        return planTerraceFacts = new PlanTerraceFacts(draft, session.Version, TerraceSamples(draft), LayoutApplies(draft));
     }
 
     /// <summary>
@@ -570,55 +567,66 @@ internal sealed class ListingWorkspace
             AgentBridgeUiControlKind.Reveal, Market is not null, open, label, () => TerracingOpen = !TerracingOpen);
     }
 
-    private const float PlanFieldsEm = 15, PlanSideEm = 20;
-    private float itemCardHeight, planCardHeight;
+    // The cards' natural heights last frame: cards sharing a row stretch to the tallest.
+    private float planCardHeight, boardCardHeight;
 
-    private static string ApplyLabel(int inheriting) => $"Apply to {inheriting} inheriting item{(inheriting == 1 ? "" : "s")}";
-
-    /// <summary>The Plan Default card's right column: Rounding, Layout, samples and the Set flat / Apply footer.</summary>
-    private float PlanSideWidth(ListingPlanDraft draft)
+    /// <summary>The Plan Default card's width: wide enough for its Multi-retainer layout row, and at least 300 px.</summary>
+    private static float PlanCardWidth()
     {
-        var layout = ImGui.CalcTextSize("Multi-retainer layout").X + (8 * ImGuiHelpers.GlobalScale) + TerraceEditor.SegmentWidth(["Sequential", "Mirrored"]);
-        var footer = TerraceEditor.SmallButtonWidth("Set flat") + ImGui.GetStyle().ItemSpacing.X
-            + TerraceEditor.SmallButtonWidth(ApplyLabel(PlanFacts(draft).Inheriting));
-        return Math.Max(PlanSideEm * ImGui.GetFontSize(), Math.Max(layout, footer));
+        var s = ImGuiHelpers.GlobalScale;
+        var layout = ImGui.CalcTextSize("Multi-retainer layout").X + (8 * s) + TerraceEditor.SegmentWidth(["Sequential", "Mirrored"]);
+        return Math.Max(300 * s, layout + (2 * TerraceEditor.CardPadding.X));
     }
 
     /// <summary>
-    /// The docked Terracing panel: the selected Market item's card and the plan default's card side by side (wider item
-    /// card while its Custom column shows) at a shared height, else stacked when the dock is too narrow for both.
+    /// The docked Terracing panel: the Plan Default card, the item table and the focused item's Board card side by side at
+    /// a shared height. Narrower, the Board card drops below the other two; narrower still, all three stack.
     /// </summary>
     private void DrawTerracingPanel(ListingPlanDraft draft)
     {
+        if (Market is not { } market) return;
         var width = ImGui.GetContentRegionAvail().X;
-        var em = ImGui.GetFontSize();
-        var gap = .75f * em;
-        var pads = 2 * TerraceEditor.CardPadding.X;
-        var itemMin = (Market?.ItemCardMinWidth() ?? 0) + pads;
-        var planMin = ((PlanFieldsEm + 1) * em) + PlanSideWidth(draft) + pads;
-        if (itemMin + gap + planMin <= width)
+        var gap = .75f * ImGui.GetFontSize();
+        var planWidth = PlanCardWidth();
+        var boardWidth = ListingMarketView.BoardCardWidth;
+        var tableMin = market.ItemZoneMinWidth();
+        var tableHeight = market.ItemZoneNaturalHeight();
+        var pad = TerraceEditor.CardPadding.Y;
+        if (planWidth + gap + tableMin + gap + boardWidth <= width)
         {
-            var share = Market?.SelectedCustom == true ? 1.6f / 2.6f : 1.15f / 2.15f;
-            var left = Math.Clamp(MathF.Floor((width - gap) * share), itemMin, width - gap - planMin);
-            var target = Math.Max(itemCardHeight, planCardHeight);
-            var pin = ImGui.GetCursorScreenPos().Y + target - TerraceEditor.CardPadding.Y;
-            var needed = TerraceEditor.Card("item", left, inner => Market?.DrawSelectedItem(inner, pin), target);
-            itemCardHeight = Market is { SelectedNaturalHeight: > 0 } market ? market.SelectedNaturalHeight : needed;
+            // The Board card fills the row the other two set, and only a Custom item's editor can make the row taller.
+            var shared = Math.Max(tableHeight, planCardHeight);
+            var height = Math.Max(shared, boardCardHeight);
+            var ladderBottom = ImGui.GetCursorScreenPos().Y + shared - pad;
+            var pin = ImGui.GetCursorScreenPos().Y + height - pad;
+            TerraceEditor.Card("plan", planWidth, inner => DrawPlanDefaultCard(draft, inner, pin), height);
             ImGui.SameLine(0, gap);
-            TerraceEditor.Card("plan", width - gap - left, inner => DrawPlanDefaultCard(draft, inner, pin), target);
+            market.DrawItemZone(width - planWidth - boardWidth - (2 * gap), height);
+            ImGui.SameLine(0, gap);
+            boardCardHeight = TerraceEditor.Card("board", boardWidth, inner => market.DrawBoardCardBody(inner, ladderBottom), height);
+            return;
+        }
+        if (planWidth + gap + tableMin <= width)
+        {
+            var height = Math.Max(tableHeight, planCardHeight);
+            var pin = ImGui.GetCursorScreenPos().Y + height - pad;
+            TerraceEditor.Card("plan", planWidth, inner => DrawPlanDefaultCard(draft, inner, pin), height);
+            ImGui.SameLine(0, gap);
+            market.DrawItemZone(width - planWidth - gap, height);
         }
         else
         {
-            TerraceEditor.Card("item", width, inner => Market?.DrawSelectedItem(inner));
             TerraceEditor.Card("plan", width, inner => DrawPlanDefaultCard(draft, inner));
-            itemCardHeight = planCardHeight = 0;
+            market.DrawItemZone(width, tableHeight);
         }
+        TerraceEditor.Card("board", width, inner => market.DrawBoardCardBody(inner));
+        boardCardHeight = 0;
     }
 
     /// <summary>
-    /// The plan default's card: the plan-wide Terraces / Rise / Ceiling (+% only) and Shape, then Rounding and Layout,
-    /// sample staircases, Set flat, and Apply to inheriting items — in two columns when wide enough, the footer pinned to
-    /// <paramref name="pinBottom"/>. Editing the default alone never touches a price; Apply (or an item's Set) writes them.
+    /// The plan default's card: the plan-wide Terraces / Rise / Ceiling (+% only) and Shape, then Rounding and Layout, with
+    /// Set flat pinned to <paramref name="pinBottom"/>. Editing the default alone never touches a price; an item's Set
+    /// writes them.
     /// </summary>
     private void DrawPlanDefaultCard(ListingPlanDraft draft, float width, float pinBottom = 0)
     {
@@ -627,114 +635,31 @@ internal sealed class ListingWorkspace
         var bodyTop = ImGui.GetCursorScreenPos().Y;
         var facts = PlanFacts(draft);
         var samples = facts.Samples;
-        TerraceEditor.CardHeader("Plan Default Terracing", draft.Name, width);
+        TerraceEditor.CardHeader("Plan Default", draft.Name, width);
         ImGui.Dummy(new Vector2(0, 2 * s));
         // With nothing priced yet the fields still relate to each other (percent of any Floor, no Surface limit),
         // but there are no slots to count under the curve.
         var anchor = samples.Count > 0 ? samples[0] : (Name: string.Empty, Floor: 1_000_000, Slots: PriceTerraceSpec.MaxTerraces);
         planTerraceEditor.Sync(draft.PlanId, draft.DefaultTerrace, spec => session.SetDefaultTerrace(spec), anchor.Floor, anchor.Slots);
-        var sideWidth = PlanSideWidth(draft);
-        var columns = width >= ((PlanFieldsEm + 1) * ImGui.GetFontSize()) + sideWidth;
-        var mainWidth = columns ? width - ImGui.GetFontSize() - sideWidth : width;
-        var side = columns ? sideWidth : width;
-        var top = ImGui.GetCursorScreenPos();
-        if (columns) ImGui.BeginGroup();
-        planTerraceEditor.DrawFields(registry, mainWidth);
+        planTerraceEditor.DrawFields(registry, width);
         var n = planTerraceEditor.Resolution.Terraces;
-        planTerraceEditor.DrawShape(n, samples.Count > 0 ? anchor.Slots : 0, mainWidth, registry);
-        var mainBottom = 0f;
-        if (columns)
-        {
-            ImGui.EndGroup();
-            mainBottom = ImGui.GetItemRectMax().Y;
-            ImGui.SetCursorScreenPos(new Vector2(top.X + width - sideWidth, top.Y));
-            ImGui.BeginGroup();
-        }
+        planTerraceEditor.DrawShape(n, samples.Count > 0 ? anchor.Slots : 0, width, registry);
         // The anchor sample alone can resolve flat (one slot) while the default still terraces other items.
-        var spec = session.Draft?.DefaultTerrace;
-        var terraced = spec is { IsFlat: false };
-        if (terraced) planTerraceEditor.DrawRoundingAndLayout(facts.LayoutApplies, side, registry);
-        facts = PlanFacts(draft);
-        spec = session.Draft?.DefaultTerrace;
-        terraced = spec is { IsFlat: false };
-        if (terraced && samples.Count > 0)
-        {
-            if (!columns) ListingMarketView.Divider(width);
-            foreach (var (name, floor, slots) in samples)
-            {
-                var steps = PriceTerracePlanner.Staircase(floor, spec, slots, PriceTerracePlanner.Resolve(floor, spec, slots));
-                if (steps.Count > 1) DrawSampleCard(name, floor, steps, side);
-            }
-        }
-        var inheriting = facts.ApplyChanges ? facts.Inheriting : 0;
-        if (!columns)
-        {
-            if (terraced || inheriting > 0) DrawPlanFooter(terraced, inheriting, width);
-            return;
-        }
-        ImGui.EndGroup();
-        var sideBottom = ImGui.GetItemRectMax().Y;
-        var natural = Math.Max(mainBottom, sideBottom);
-        if (terraced || inheriting > 0)
+        if (session.Draft?.DefaultTerrace is { IsFlat: false }) planTerraceEditor.DrawRoundingAndLayout(facts.LayoutApplies, width, registry);
+        var contentBottom = ImGui.GetCursorScreenPos().Y;
+        var natural = contentBottom - spacing;
+        if (session.Draft?.DefaultTerrace is { IsFlat: false })
         {
             var footer = (7 * s) + spacing + ImGui.GetTextLineHeight();
-            var footerTop = Math.Max(sideBottom + spacing, mainBottom - footer);
-            natural = footerTop + footer;
-            ImGui.SetCursorScreenPos(new Vector2(top.X + width - sideWidth, Math.Max(footerTop, pinBottom - footer)));
-            DrawPlanFooter(terraced, inheriting, sideWidth);
-        }
-        else ImGui.SetCursorScreenPos(new Vector2(top.X, natural));
-        planCardHeight = natural - bodyTop + (2 * TerraceEditor.CardPadding.Y);
-    }
-
-    /// <summary>A divider, then Set flat (when terraced) and Apply to <paramref name="inheriting"/> items right-aligned (when any).</summary>
-    private void DrawPlanFooter(bool terraced, int inheriting, float width)
-    {
-        // Grouped so the buttons start under the divider when the footer sits in the card's side column.
-        ImGui.BeginGroup();
-        ListingMarketView.Divider(width);
-        var x = ImGui.GetCursorPosX();
-        if (terraced)
-        {
+            var footerTop = Math.Max(contentBottom, pinBottom - footer);
+            natural = contentBottom + footer;
+            ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, footerTop));
+            ListingMarketView.Divider(width);
             if (ImGui.SmallButton("Set flat")) session.SetDefaultTerrace(null);
             registry.RegisterLastButton("quartermaster.listings.plan.terracing.flat", "Make the plan default Flat", true,
                 () => session.SetDefaultTerrace(null), "Set flat");
         }
-        if (inheriting > 0)
-        {
-            var label = ApplyLabel(inheriting);
-            if (terraced) ImGui.SameLine();
-            ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), x + width - TerraceEditor.SmallButtonWidth(label)));
-            if (ImGui.SmallButton(label)) session.ApplyDefaultTerraceToInheriting();
-            registry.RegisterLastButton("quartermaster.listings.plan.terracing.apply", "Re-terrace every inheriting item at its current Floor",
-                true, () => session.ApplyDefaultTerraceToInheriting(), label);
-        }
-        ImGui.EndGroup();
-    }
-
-    /// <summary>One sample item under the plan default: its name and Floor, then its staircase with prices in the info colour.</summary>
-    private static void DrawSampleCard(string name, int floor, IReadOnlyList<PriceTerrace> steps, float width)
-    {
-        // Sized up front: the enclosing card already holds the draw list's channel split.
-        var s = ImGuiHelpers.GlobalScale;
-        var pad = new Vector2(7 * s, 5 * s);
-        var inner = width - (2 * pad.X);
-        var line = ImGui.GetTextLineHeight();
-        var spacing = ImGui.GetStyle().ItemSpacing.Y;
-        var lines = 1 + TerraceEditor.StepsTextLines(steps, false, inner);
-        var height = (2 * pad.Y) + (lines * line) + ((lines - 1) * spacing);
-        var origin = ImGui.GetCursorScreenPos();
-        var draw = ImGui.GetWindowDrawList();
-        var rounding = ImGui.GetStyle().FrameRounding;
-        draw.AddRectFilled(origin, origin + new Vector2(width, height), TerraceEditor.InsetBg, rounding);
-        draw.AddRect(origin, origin + new Vector2(width, height), TerraceEditor.InsetBorder, rounding);
-        ImGui.SetCursorScreenPos(origin + pad);
-        ImGui.BeginGroup();
-        TerraceEditor.CardHeader(name, $"Floor {floor:N0}", inner);
-        TerraceEditor.DrawStepsText(steps, false, inner, QuartermasterPalette.Info);
-        ImGui.EndGroup();
-        ImGui.SetCursorScreenPos(origin);
-        ImGui.Dummy(new Vector2(width, height));
+        planCardHeight = natural - bodyTop + (2 * TerraceEditor.CardPadding.Y);
     }
 
     /// <summary>The characters whose retainers the table shows: the logged-in one first, then the others the plan lists on or opened.</summary>
