@@ -47,7 +47,7 @@ internal sealed partial class MarketRunPane(Func<uint, uint?> resolveWorkshopPro
     // Each planned retainer's own slice, evaluated over the logged-in character's live projection; reset with the cache.
     private readonly Dictionary<ulong, MarketRunEvaluation> retainerRuns = [];
     private IReadOnlyList<MarketRunItem> items = [];
-    // Set only for a plan that lists on another character or names a supply source; null keeps the single-character pane.
+    // Set only for a plan that lists on another character or has another character in scope; null keeps the single-character pane.
     private MultiCharacterMarketRunPlan? multi;
     // Every character's run once the supply leg lands; set with multi. Every figure the pane shows comes from it.
     private MultiCharacterPostSupply? post;
@@ -96,7 +96,7 @@ internal sealed partial class MarketRunPane(Func<uint, uint?> resolveWorkshopPro
             // participant opened a shared plan) keeps the stow and move figures below, over its live projection.
             local = runtime.Owner.HasStableIdentity ? runtime.Owner : view.Owner;
             var projections = MarketRunPresentation.Projections(runtime, Courier, view);
-            multi = MultiCharacterMarketRunPlanner.Evaluate(view, projections);
+            multi = MultiCharacterMarketRunPlanner.Evaluate(view, projections, runtime.State.Placements);
             post = MultiCharacterMarketRunPlanner.PostSupply(multi, projections);
             plan = multi.RunFor(local)?.Plan ?? ListingPlanCatalog.ForCharacter(view, local);
             run = multi.RunFor(local)?.Run ?? MarketRunPlanner.Evaluate(plan, runtime.Browser);
@@ -171,8 +171,8 @@ internal sealed partial class MarketRunPane(Func<uint, uint?> resolveWorkshopPro
                 flows[(item.ItemId, item.Quality)] = new ItemFlow(
                     post!.Runs.Sum(r => r.LocalUnits(item.ItemId, item.Quality)),
                     post.Runs.Sum(r => r.CourierUnits(item.ItemId, item.Quality)),
-                    // Only a participating source's stock is counted in the plan's reserves.
-                    routes.Where(t => post.RunFor(t.Source) is not null).Sum(t => t.Quantity),
+                    // Every source is in scope, so every unit it ships to a listing leaves the plan's reserve.
+                    routes.Sum(t => t.Quantity),
                     routes);
             }
         }

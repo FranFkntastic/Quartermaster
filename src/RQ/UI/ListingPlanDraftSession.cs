@@ -68,7 +68,7 @@ internal sealed class ListingPlanDraftSession(
         // edits join that plan rather than colliding with it.
         var local = Draft.Assignments.Select(ListingPlanCatalog.Copy).ToArray();
         var localReserves = Draft.Reserves.Select(ListingPlanCatalog.Copy).ToArray();
-        var localSources = Draft.SupplySources.Select(source => source with { }).ToArray();
+        var localSources = Draft.ScopeCharacters.Select(source => source with { }).ToArray();
         var localDefault = PriceTerraceSpec.CopyOf(Draft.DefaultTerrace);
         var localTerraces = ListingPlanCatalog.CopyItemTerraces(Draft.ItemTerraces);
         Draft = ListingPlanCatalog.Draft(document, owner, plan.Id, browser);
@@ -81,8 +81,8 @@ internal sealed class ListingPlanDraftSession(
         }
         Draft.Reserves.AddRange(localReserves);
         foreach (var source in localSources)
-            if (!Draft.SupplySources.Any(known => ListingPlanCatalog.SameCharacter(known, source)))
-                Draft.SupplySources.Add(source);
+            if (!Draft.ScopeCharacters.Any(known => ListingPlanCatalog.SameCharacter(known, source)))
+                Draft.ScopeCharacters.Add(source);
         MergedElsewhere = true;
         Changed();
     }
@@ -111,8 +111,8 @@ internal sealed class ListingPlanDraftSession(
                 !baselineReserves.TryGetValue(id, out var before) || !currentReserves.TryGetValue(id, out var after) ||
                 !ListingPlanCatalog.ReserveEquals(before, after)))
             .ToHashSet();
-        // The supply source list is one plan-level value: a change to it is one pending change, keyed by the plan.
-        if (!SameSources(Draft.SupplySources, Draft.BaselineSupplySources)) changed.Add(Draft.PlanId);
+        // The plan's scope is one plan-level value: a change to it is one pending change, keyed by the plan.
+        if (!SameSources(Draft.ScopeCharacters, Draft.BaselineScopeCharacters)) changed.Add(Draft.PlanId);
         // Terracing is authoring policy: the default is one pending change, each item's override another.
         if (!PriceTerraceSpec.Same(Draft.DefaultTerrace, Draft.BaselineDefaultTerrace)) changed.Add(DefaultTerraceKey);
         foreach (var key in Draft.ItemTerraces.Concat(Draft.BaselineItemTerraces).Select(t => (t.ItemId, t.Quality)).Distinct())
@@ -163,7 +163,7 @@ internal sealed class ListingPlanDraftSession(
         issueKey = (Version, runtime.Revision);
         return issues = Draft is null ? [] : ListingPlanCatalog.Validate(Draft.Assignments, Draft.Reserves,
                 id => MaxStack(runtime.Browser, id), runtime.Retainers, Draft.Owner)
-            .Concat(ListingPlanCatalog.ValidateSupplySources(Draft.SupplySources, Draft.Owner, Draft.PlanId))
+            .Concat(ListingPlanCatalog.ValidateScopeCharacters(Draft.ScopeCharacters, Draft.Owner, Draft.PlanId))
             .ToArray();
     }
 
@@ -477,8 +477,8 @@ internal sealed class ListingPlanDraftSession(
         return changed;
     }
 
-    /// <summary>Replaces the plan's supply source characters (in preference order); the owner is never its own source.</summary>
-    public void SetSupplySources(IEnumerable<OwnerScope> sources)
+    /// <summary>Replaces the characters added to the plan's scope (in preference order); the owner is always in scope, never added.</summary>
+    public void SetScopeCharacters(IEnumerable<OwnerScope> sources)
     {
         if (Draft is null) return;
         var next = new List<OwnerScope>();
@@ -486,18 +486,18 @@ internal sealed class ListingPlanDraftSession(
             if (source is { HasStableIdentity: true } && !ListingPlanCatalog.SameCharacter(source, Draft.Owner) &&
                 !next.Any(known => ListingPlanCatalog.SameCharacter(known, source)))
                 next.Add(source with { });
-        if (SameSources(next, Draft.SupplySources)) return;
-        Draft.SupplySources = next;
+        if (SameSources(next, Draft.ScopeCharacters)) return;
+        Draft.ScopeCharacters = next;
         Changed();
     }
 
-    /// <summary>Adds <paramref name="character"/> as the last supply source, or removes it when it already is one.</summary>
-    public void ToggleSupplySource(OwnerScope character)
+    /// <summary>Adds <paramref name="character"/> to the end of the plan's scope, or removes it when it is already there.</summary>
+    public void ToggleScopeCharacter(OwnerScope character)
     {
         if (Draft is null) return;
-        SetSupplySources(Draft.SupplySources.Any(source => ListingPlanCatalog.SameCharacter(source, character))
-            ? Draft.SupplySources.Where(source => !ListingPlanCatalog.SameCharacter(source, character)).ToArray()
-            : Draft.SupplySources.Append(character).ToArray());
+        SetScopeCharacters(Draft.ScopeCharacters.Any(source => ListingPlanCatalog.SameCharacter(source, character))
+            ? Draft.ScopeCharacters.Where(source => !ListingPlanCatalog.SameCharacter(source, character)).ToArray()
+            : Draft.ScopeCharacters.Append(character).ToArray());
     }
 
     public ListingReserveRule AddReserve(uint itemId, string itemName, ItemQualityPolicy quality)
@@ -674,7 +674,7 @@ internal sealed class ListingPlanDraftSession(
             IncompleteListingRetainerIds = draft.IncompleteListingRetainerIds,
             Assignments = draft.Assignments, BaselineAssignments = [],
             Reserves = draft.Reserves, BaselineReserves = [],
-            SupplySources = draft.SupplySources, BaselineSupplySources = [],
+            ScopeCharacters = draft.ScopeCharacters, BaselineScopeCharacters = [],
             DefaultTerrace = draft.DefaultTerrace, BaselineDefaultTerrace = null,
             ItemTerraces = draft.ItemTerraces, BaselineItemTerraces = [],
         };
@@ -743,11 +743,11 @@ internal sealed class ListingPlanDraftSession(
         var planId = Draft!.PlanId;
         var (canonicalSources, canonicalDefault, canonicalTerraces) = state.Read(document =>
             ListingPlanCatalog.FindPlan(document, owner, planId) is { } plan
-                ? (plan.SupplySources.Select(source => source with { }).ToList(), PriceTerraceSpec.CopyOf(plan.DefaultTerrace),
+                ? (plan.ScopeCharacters.Select(source => source with { }).ToList(), PriceTerraceSpec.CopyOf(plan.DefaultTerrace),
                     ListingPlanCatalog.CopyItemTerraces(plan.ItemTerraces))
                 : ([], null, []));
-        var sources = SameSources(Draft.SupplySources, Draft.BaselineSupplySources) ? canonicalSources : Draft.SupplySources;
-        // Terracing rebases like the supply sources: an unsaved edit stays pending on top of the canonical value.
+        var sources = SameSources(Draft.ScopeCharacters, Draft.BaselineScopeCharacters) ? canonicalSources : Draft.ScopeCharacters;
+        // Terracing rebases like the plan's scope: an unsaved edit stays pending on top of the canonical value.
         var defaultTerrace = PriceTerraceSpec.Same(Draft.DefaultTerrace, Draft.BaselineDefaultTerrace) ? canonicalDefault : Draft.DefaultTerrace;
         var itemTerraces = ListingItemTerraceOverride.Same(Draft.ItemTerraces, Draft.BaselineItemTerraces) ? canonicalTerraces : Draft.ItemTerraces;
         Draft = new ListingPlanDraft
@@ -758,8 +758,8 @@ internal sealed class ListingPlanDraftSession(
             BaselineAssignments = baseline.Select(ListingPlanCatalog.Copy).ToList(),
             Reserves = reserves.Select(ListingPlanCatalog.Copy).ToList(),
             BaselineReserves = baselineReserves.Select(ListingPlanCatalog.Copy).ToList(),
-            SupplySources = sources.Select(source => source with { }).ToList(),
-            BaselineSupplySources = canonicalSources.Select(source => source with { }).ToList(),
+            ScopeCharacters = sources.Select(source => source with { }).ToList(),
+            BaselineScopeCharacters = canonicalSources.Select(source => source with { }).ToList(),
             DefaultTerrace = PriceTerraceSpec.CopyOf(defaultTerrace),
             BaselineDefaultTerrace = PriceTerraceSpec.CopyOf(canonicalDefault),
             ItemTerraces = ListingPlanCatalog.CopyItemTerraces(itemTerraces),

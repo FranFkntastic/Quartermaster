@@ -80,12 +80,12 @@ internal sealed partial class MarketRunPane
         return key;
     }
 
-    /// <summary>The logged-in character alone for a one-character plan; otherwise every character the plan lists on or draws from.</summary>
+    /// <summary>The logged-in character alone for a one-character plan; otherwise it and every character in the plan's scope.</summary>
     private IReadOnlyList<OwnerScope> PlanCharacters(QuartermasterRuntimeSnapshot runtime, ListingPlan view)
     {
         if (!MultiCharacter) return [runtime.Owner];
         var characters = new List<OwnerScope>();
-        foreach (var character in new[] { runtime.Owner, view.Owner }.Concat(ListingPlanCatalog.ParticipatingCharacters(view)).Concat(view.SupplySources))
+        foreach (var character in ListingPlanCatalog.Scope(view).Prepend(runtime.Owner))
             if (character.HasStableIdentity && !characters.Any(known => ListingPlanCatalog.SameCharacter(known, character)))
                 characters.Add(character);
         return characters;
