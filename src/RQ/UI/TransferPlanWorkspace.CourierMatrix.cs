@@ -269,8 +269,7 @@ internal sealed partial class TransferPlanWorkspace
     {
         foreach (var id in ids)
         {
-            courierSeen.Add(id);
-            courierExpansion.SetExpanded(CourierKey(id), open);
+            courierList.SetExpanded(CourierKey(id), open);
         }
     }
 

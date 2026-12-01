@@ -27,9 +27,19 @@ internal sealed partial class TransferPlanWorkspace
     private float courierWhoWidth;
     private static readonly string ConfirmIcon = FontAwesomeIcon.Check.ToIconString();
     private static readonly string DismissIcon = FontAwesomeIcon.Times.ToIconString();
-    private readonly DalamudExpandableRows courierExpansion = new();
-    /// <summary>Lines drawn at least once: a line opens the first time it is shown, then keeps the user's choice.</summary>
-    private readonly HashSet<Guid> courierSeen = [];
+    /// <summary>
+    /// The courier compact list: expansion by line, exception-first ordering, and the place rows' shared parts. A line
+    /// that needs the user opens on its own when first shown or when it newly needs the user; otherwise it keeps the
+    /// user's choice.
+    /// </summary>
+    private readonly DalamudDestinationList courierList = new("RQCourierLines", DalamudDestinationListStyle.Default with
+    {
+        Incoming = QuartermasterPalette.Courier,
+        Warning = QuartermasterPalette.Amber,
+        Suggest = QuartermasterPalette.Info,
+        Source = QuartermasterPalette.Courier,
+    });
+    private List<TransferWorkbenchRow>? courierOrdered;
     private readonly Dictionary<Guid, string> courierKeys = [];
     /// <summary>The Target input being typed in and its text, so a half-typed value survives redraws.</summary>
     private string? afterEditKey;
@@ -91,25 +101,34 @@ internal sealed partial class TransferPlanWorkspace
         return key;
     }
 
-    private bool CourierExpanded(Guid ruleId) => courierExpansion.IsExpanded(CourierKey(ruleId));
+    private bool CourierExpanded(Guid ruleId) => courierList.IsExpanded(CourierKey(ruleId));
 
     /// <summary>
-    /// The first time a line is shown it opens only when it needs the user (a shortfall, surplus with
-    /// nowhere to go, nothing to move between, or its own refusal); quiet lines start closed. A line
-    /// opened before it was first shown (just added or sent) stays open.
+    /// Records whether a line needs the user (a shortfall, surplus with nowhere to go, nothing to move between, or its
+    /// own refusal): such a line opens the first time it is shown and again whenever it newly needs the user; quiet lines
+    /// start closed. A line opened before it was first shown (just added or sent) stays open.
     /// </summary>
-    private void EnsureCourierSeen(TransferWorkbenchRow row)
-    {
-        if (!courierSeen.Add(row.Rule.Id))
-            return;
-        var key = CourierKey(row.Rule.Id);
-        if (!courierExpansion.IsExpanded(key))
-            courierExpansion.SetExpanded(key, CourierNeedsUser(row));
-    }
+    private void EnsureCourierSeen(TransferWorkbenchRow row) => courierList.Observe(CourierKey(row.Rule.Id), CourierException(row));
 
     private static bool CourierNeedsUser(TransferWorkbenchRow row) =>
         row.Distribution is { NeedsAttention: true } ||
         row.CourierRefusal is { } refusal && !CourierSession.IsPlanWide(refusal.Code);
+
+    /// <summary>A line that needs the user and is not paused: it sorts first, opens on its own and carries the amber edge.</summary>
+    private static bool CourierException(TransferWorkbenchRow row) => row.Rule.Enabled && CourierNeedsUser(row);
+
+    /// <summary>
+    /// The lines with exceptions first, each group in the table's sort order. Returns the previous list while the order is
+    /// unchanged, so the row keys built from it are reused.
+    /// </summary>
+    private IReadOnlyList<TransferWorkbenchRow> CourierOrder(IReadOnlyList<TransferWorkbenchRow> rows)
+    {
+        var ordered = courierList.Order(rows, row => CourierKey(row.Rule.Id), CourierException);
+        if (courierOrdered is { } previous && previous.Count == ordered.Count &&
+            previous.Zip(ordered).All(pair => ReferenceEquals(pair.First, pair.Second)))
+            return previous;
+        return courierOrdered = ordered;
+    }
 
     /// <summary>
     /// Draws the item rows clipped to the viewport. An open row has its places under it, so the
@@ -153,13 +172,13 @@ internal sealed partial class TransferPlanWorkspace
         var cell = ImGui.GetCursorPos();
         var style = ImGui.GetStyle();
         var rowTop = ImGui.GetCursorScreenPos().Y - style.CellPadding.Y;
-        var open = courierExpansion.DrawToggle(key);
+        var open = courierList.DrawLead(key, CourierException(row));
         var expanderHovered = ImGui.IsItemHovered();
         reviewRegistry.RegisterLastButton(
             $"quartermaster.courier.line.expand.{rule.Id:N}",
             $"{(open ? "Collapse" : "Expand")} the places of {rule.ItemName}",
             true,
-            () => courierExpansion.SetExpanded(key, !courierExpansion.IsExpanded(key)),
+            () => courierList.Toggle(key),
             open ? "Expanded" : "Collapsed");
         ImGui.SetCursorPos(cell);
         // The selection target goes after the expander, which keeps its clicks.
@@ -171,15 +190,10 @@ internal sealed partial class TransferPlanWorkspace
             targetHovered = ImGui.IsItemHovered();
         }
         // A double-click anywhere on the item row opens or closes it, except on its own buttons or the trailing menu column.
-        if (!expanderHovered && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left) && ImGui.IsWindowHovered() &&
-            (targetHovered || !ImGui.IsAnyItemHovered()))
-        {
-            var mouse = ImGui.GetMousePos();
-            var menuLeft = ImGui.GetWindowPos().X + ImGui.GetWindowContentRegionMax().X - CourierMenuWidth - 4f;
-            if (mouse.X < menuLeft && mouse.Y >= rowTop && mouse.Y < rowTop + ImGui.GetFrameHeight() + (style.CellPadding.Y * 2f))
-                courierExpansion.Toggle(key);
-        }
-        ImGui.SetCursorPos(new Vector2(cell.X + CourierIndent(), cell.Y));
+        if (!expanderHovered)
+            courierList.ToggleOnDoubleClick(key, rowTop, ImGui.GetFrameHeight() + (style.CellPadding.Y * 2f),
+                ImGui.GetWindowPos().X + ImGui.GetWindowContentRegionMax().X - CourierMenuWidth - 4f, targetHovered);
+        ImGui.SetCursorPos(new Vector2(cell.X + DalamudDestinationList.LeadWidth(), cell.Y));
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(rule.ItemName);
         if (rule.Quality != ItemQualityPolicy.Any)
@@ -215,13 +229,6 @@ internal sealed partial class TransferPlanWorkspace
             ImGui.SameLine();
             ImGui.TextDisabled(text);
         }
-    }
-
-    /// <summary>Where a line's name starts, past its expander; its places line up under it.</summary>
-    private static float CourierIndent()
-    {
-        var style = ImGui.GetStyle();
-        return ImGui.CalcTextSize(">").X + (style.FramePadding.X * 2f) + style.ItemInnerSpacing.X;
     }
 
     private static string CourierOutcome(TransferWorkbenchRow row) =>
@@ -272,14 +279,15 @@ internal sealed partial class TransferPlanWorkspace
     }
 
     /// <summary>
-    /// A line's places as rows of the plan table in listed order, then the place it suggests (while it
-    /// lists a single place), then the row that adds a place.
+    /// A line's places as rows of the plan table in listed order, then the place it suggests (while it lists a single
+    /// place), then what has no listed place to go, then the row that adds a place.
     /// </summary>
     private void DrawCourierPlaces(TransferWorkbenchRow row)
     {
         if (row.Distribution is not { } allocation)
             return;
         var rule = row.Rule;
+        var runtime = row.Runtime;
         var whoWidth = 0f;
         foreach (var spot in allocation.Places)
             whoWidth = Math.Max(whoWidth, ImGui.CalcTextSize(CourierSession.CharacterLabel(spot.Character)).X);
@@ -287,74 +295,80 @@ internal sealed partial class TransferPlanWorkspace
             whoWidth = Math.Max(whoWidth, ImGui.CalcTextSize(CourierSession.CharacterLabel(offered.Character)).X);
         // The widest name seen so far, so containers line up across items rather than per item.
         courierWhoWidth = whoWidth = Math.Max(courierWhoWidth, whoWidth);
-        var layout = new PlaceLayout(CourierIndent(), whoWidth);
-        ImGui.PushID(CourierKey(rule.Id));
+        var paused = rule.Enabled ? (Vector4?)null : PausedRowColor;
+        var rows = new List<DalamudDestinationRow<CourierPlaceCell>>(allocation.Places.Length + 2);
+        DalamudDestinationRow<CourierPlaceCell> Place(CourierSpot spot, int rank, bool suggested) =>
+            new(DalamudDestinationRowKind.Destination, PlaceKey(rule.Id, spot), CourierSession.ContainerLabel(runtime, spot.Retainer),
+                new CourierPlaceCell(row, spot, suggested))
+            {
+                Rank = rank,
+                Qualifier = CourierSession.CharacterLabel(spot.Character),
+                QualifierColor = !suggested && spot.Character.Matches(runtime.Owner) ? QuartermasterPalette.Info : QuartermasterPalette.Dim,
+                Muted = suggested,
+                Background = paused,
+            };
         for (var index = 0; index < allocation.Places.Length; index++)
-            DrawCourierPlace(row, allocation.Places[index], index, layout);
+            rows.Add(Place(allocation.Places[index], index + 1, false));
         if (allocation.Suggestion is { } suggestion)
-            DrawCourierPlace(row, suggestion, allocation.Places.Length, layout, suggested: true);
-        DrawAddPlace(row, allocation, layout);
+            rows.Add(Place(suggestion, allocation.Places.Length + 1, true));
+        if (rule.Enabled && allocation.Stuck > 0)
+            rows.Add(new(DalamudDestinationRowKind.Unplaced, "unplaced", "Unplaced", new CourierPlaceCell(row, null, false))
+            {
+                Units = allocation.Stuck,
+            });
+        ImGui.PushID(CourierKey(rule.Id));
+        courierList.DrawRows(rows, CourierPlaceColumns(), 0, new DalamudDestinationRowsLayout(DalamudDestinationList.LeadWidth(), whoWidth));
+        DrawAddPlace(row, allocation, DalamudDestinationList.LeadWidth());
         ImGui.PopID();
     }
 
-    /// <summary>Where a place row's character and container start, so every row of a line lines up.</summary>
-    private readonly record struct PlaceLayout(float Indent, float WhoWidth);
+    /// <summary>One place row's data: the line, the place (null on the unplaced row), and whether it is only suggested.</summary>
+    private sealed record CourierPlaceCell(TransferWorkbenchRow Row, CourierSpot? Spot, bool Suggested);
 
-    /// <summary>Starts a place row in the item column; returns where its character starts.</summary>
-    private float BeginPlaceRow(TransferWorkbenchRow row, PlaceLayout layout)
-    {
-        ImGui.TableNextRow();
-        if (!row.Rule.Enabled)
-            ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(PausedRowColor));
-        ImGui.TableSetColumnIndex(0);
-        var start = ImGui.GetCursorPosX() + layout.Indent;
-        ImGui.SetCursorPosX(start);
-        ImGui.AlignTextToFramePadding();
-        return start;
-    }
+    private IReadOnlyList<DalamudDestinationColumn<CourierPlaceCell>>? courierPlaceColumns;
 
-    /// <summary>
-    /// One listed place: character, container, what it has, its bounds and its move. The suggested
-    /// place is drawn dimmed with its bounds locked and offers to be confirmed or dismissed.
-    /// </summary>
-    private void DrawCourierPlace(TransferWorkbenchRow row, CourierSpot spot, int index, PlaceLayout layout, bool suggested = false)
-    {
-        var runtime = row.Runtime;
-        var style = ImGui.GetStyle();
-        ImGui.PushID(index);
-        var start = BeginPlaceRow(row, layout);
-        ImGui.TextColored(suggested ? QuartermasterPalette.Dim : spot.Character.Matches(runtime.Owner) ? QuartermasterPalette.Info : QuartermasterPalette.Dim,
-            CourierSession.CharacterLabel(spot.Character));
-        ImGui.SameLine(start + layout.WhoWidth + style.ItemSpacing.X * 2f);
-        if (suggested)
-            ImGui.TextDisabled(CourierSession.ContainerLabel(runtime, spot.Retainer));
-        else
-            ImGui.TextUnformatted(CourierSession.ContainerLabel(runtime, spot.Retainer));
-
-        ImGui.TableSetColumnIndex(1);
-        RightAligned(spot.Has?.ToString("N0") ?? "—", spot.Has is null || suggested ? QuartermasterPalette.Dim : null);
-        ImGui.TableSetColumnIndex(2);
-        if (suggested)
+    /// <summary>The place rows' cells in the plan table's columns: place, Has, Target, Moves, then remove or the suggestion's choice.</summary>
+    private IReadOnlyList<DalamudDestinationColumn<CourierPlaceCell>> CourierPlaceColumns() => courierPlaceColumns ??=
+    [
+        new("Place", DalamudDestinationCell.Label),
+        new("Has", DalamudDestinationCell.Custom, Draw: cell =>
         {
+            if (cell.Value.Spot is { } spot)
+                RightAligned(spot.Has?.ToString("N0") ?? "—", spot.Has is null || cell.Value.Suggested ? QuartermasterPalette.Dim : null);
+        }),
+        new("Target", DalamudDestinationCell.Custom, Draw: cell =>
+        {
+            if (cell.Value.Spot is not { } spot)
+                return;
+            if (!cell.Value.Suggested)
+            {
+                DrawTargetInput(cell.Value.Row, spot);
+                return;
+            }
             var locked = string.Empty;
             ImGui.BeginDisabled();
             ImGui.SetNextItemWidth(-1);
             ImGui.InputTextWithHint("##target", spot.End.ToString("N0"), ref locked, 16, ImGuiInputTextFlags.ReadOnly);
             ImGui.EndDisabled();
-        }
-        else
-            DrawTargetInput(row, spot);
-        ImGui.TableSetColumnIndex(3);
-        var delta = spot.Delta;
-        RightAligned(delta < 0 ? $"−{-delta:N0}" : delta > 0 ? $"+{delta:N0}" : "—",
-            suggested || delta == 0 ? QuartermasterPalette.Dim : delta < 0 ? QuartermasterPalette.Amber : QuartermasterPalette.Green);
-        ImGui.TableSetColumnIndex(4);
-        if (suggested)
-            DrawSuggestionChoice(row, spot);
-        else
-            DrawRemovePlace(row, spot);
-        ImGui.PopID();
-    }
+        }),
+        new("Moves", DalamudDestinationCell.Custom, Draw: cell =>
+        {
+            if (cell.Value.Spot is not { } spot)
+                return;
+            var delta = spot.Delta;
+            RightAligned(delta < 0 ? $"−{-delta:N0}" : delta > 0 ? $"+{delta:N0}" : "—",
+                cell.Value.Suggested || delta == 0 ? QuartermasterPalette.Dim : delta < 0 ? QuartermasterPalette.Amber : QuartermasterPalette.Green);
+        }) { CarriesUnplaced = true },
+        new("##place-menu", DalamudDestinationCell.Custom, Draw: cell =>
+        {
+            if (cell.Value.Spot is not { } spot)
+                return;
+            if (cell.Value.Suggested)
+                DrawSuggestionChoice(cell.Value.Row, spot);
+            else
+                DrawRemovePlace(cell.Value.Row, spot);
+        }),
+    ];
 
     private static string PlaceKey(Guid ruleId, CourierSpot spot) =>
         $"{ruleId:N}.{spot.Character.LocalContentId?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}.{spot.Retainer?.ToString(CultureInfo.InvariantCulture) ?? "bags"}";
@@ -534,7 +548,7 @@ internal sealed partial class TransferPlanWorkspace
     /// The row that adds a place: a 1-click chip per unlisted container already holding the item (the
     /// suggested place has its own row), then the place picker for any other container.
     /// </summary>
-    private void DrawAddPlace(TransferWorkbenchRow row, CourierAllocation allocation, PlaceLayout layout)
+    private void DrawAddPlace(TransferWorkbenchRow row, CourierAllocation allocation, float indent)
     {
         var choices = PlaceChoices(row, allocation);
         var holders = allocation.Holders
@@ -545,35 +559,24 @@ internal sealed partial class TransferPlanWorkspace
         if (choices.Length == 0 && holders.Length == 0)
             return;
         var rule = row.Rule;
-        var start = BeginPlaceRow(row, layout);
-        var first = true;
+        ImGui.TableNextRow();
+        if (!rule.Enabled)
+            ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(PausedRowColor));
+        ImGui.TableSetColumnIndex(0);
         // Wraps under the first chip rather than the cell's edge, so the strip stays under the places.
-        void Next(float width)
-        {
-            if (first)
-            {
-                first = false;
-                return;
-            }
-            ImGui.SameLine();
-            if (ImGui.GetContentRegionAvail().X < width)
-            {
-                ImGui.NewLine();
-                ImGui.SetCursorPosX(start);
-            }
-        }
+        var chips = new DalamudChipFlow(ImGui.GetCursorPosX() + indent);
         foreach (var holder in holders)
         {
-            Next(HolderChipWidth(row.Runtime, holder));
-            DrawHolderChip(row, holder);
+            var name = HolderChipName(row.Runtime, holder);
+            var count = (holder.Has ?? 0).ToString("N0");
+            chips.Next(DalamudDestinationList.ChipWidth(name, count));
+            DrawHolderChip(row, holder, name, count);
         }
         if (choices.Length == 0)
             return;
         var label = holders.Length > 0 ? "+ Other container…" : "+ Add container…";
-        Next(ImGui.CalcTextSize(label).X);
-        ImGui.PushStyleColor(ImGuiCol.Text, QuartermasterPalette.Dim);
-        var clicked = ImGui.Selectable($"{label}##add-place", false, ImGuiSelectableFlags.None, new Vector2(ImGui.CalcTextSize(label).X, 0));
-        ImGui.PopStyleColor();
+        chips.Next(DalamudDestinationList.ChipWidth(label, string.Empty));
+        var clicked = DalamudDestinationList.DrawChip("add-place", label, string.Empty, QuartermasterPalette.Info);
         var ruleId = rule.Id;
         reviewRegistry.RegisterLastButton(
             $"quartermaster.courier.place.add.{ruleId:N}",
@@ -600,42 +603,15 @@ internal sealed partial class TransferPlanWorkspace
         return $"+ {(space > 0 ? name[..space] : name)} · {CourierSession.ContainerLabel(runtime, holder.Retainer)}";
     }
 
-    private static float HolderChipPadding => 6f * ImGuiHelpers.GlobalScale;
-
-    private static float HolderChipWidth(QuartermasterRuntimeSnapshot runtime, CourierSpot holder) =>
-        ImGui.CalcTextSize(HolderChipName(runtime, holder)).X + ImGui.GetStyle().ItemInnerSpacing.X +
-        ImGui.CalcTextSize((holder.Has ?? 0).ToString("N0")).X + (HolderChipPadding * 2f);
-
-    /// <summary>
-    /// A quiet bordered chip for a container that holds the item but is not listed: clicking it lists
-    /// the container as a pool. The name is muted and the count reads at full strength; hovering lights it.
-    /// </summary>
-    private void DrawHolderChip(TransferWorkbenchRow row, CourierSpot holder)
+    /// <summary>A quiet chip for a container that holds the item but is not listed: clicking it lists the container as a pool.</summary>
+    private void DrawHolderChip(TransferWorkbenchRow row, CourierSpot holder, string name, string count)
     {
         var runtime = row.Runtime;
         var rule = row.Rule;
-        var name = HolderChipName(runtime, holder);
-        var count = (holder.Has ?? 0).ToString("N0");
-        var padding = HolderChipPadding;
-        var inner = ImGui.GetStyle().ItemInnerSpacing.X;
-        var nameSize = ImGui.CalcTextSize(name);
-        // Frame-tall, so its text lines up with the frame-aligned text beside it.
-        var size = new Vector2(nameSize.X + inner + ImGui.CalcTextSize(count).X + (padding * 2f), ImGui.GetFrameHeight());
-        var min = ImGui.GetCursorScreenPos();
         var key = PlaceKey(rule.Id, holder);
-        var clicked = ImGui.InvisibleButton($"##holder:{key}", size);
-        var hovered = ImGui.IsItemHovered();
-        var max = min + size;
-        var draw = ImGui.GetWindowDrawList();
-        var rounding = 2f * ImGuiHelpers.GlobalScale;
-        if (hovered)
-            draw.AddRectFilled(min, max, ImGui.GetColorU32(ImGuiCol.FrameBgHovered), rounding);
-        draw.AddRect(min, max, ImGui.GetColorU32(hovered ? QuartermasterPalette.Info : ImGui.GetStyle().Colors[(int)ImGuiCol.Border]), rounding);
-        var text = new Vector2(min.X + padding, min.Y + ImGui.GetStyle().FramePadding.Y);
-        draw.AddText(text, ImGui.GetColorU32(hovered ? ImGui.GetStyle().Colors[(int)ImGuiCol.Text] : QuartermasterPalette.Dim), name);
-        draw.AddText(new Vector2(text.X + nameSize.X + inner, text.Y), ImGui.GetColorU32(ImGuiCol.Text), count);
+        var clicked = DalamudDestinationList.DrawChip($"##holder:{key}", name, count, QuartermasterPalette.Info);
         void Add() => MutateCourierLine(row, line => line.WithPlace(holder.Character, holder.Retainer));
-        if (hovered)
+        if (ImGui.IsItemHovered())
             ImGui.SetTooltip($"Include {PlaceLabel(runtime, holder)} ({(holder.Has ?? 0):N0})");
         reviewRegistry.RegisterLastButton(
             $"quartermaster.courier.holder.add.{key}",

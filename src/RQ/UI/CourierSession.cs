@@ -86,9 +86,9 @@ public sealed class CourierSession
     private static readonly string[] PlayerBagNames = InventoryScanner.PlayerBags.Select(bag => bag.ToString()).ToArray();
     private static readonly string[] RetainerPageNames = InventoryScanner.RequiredRetainerContainers.Select(bag => bag.ToString()).ToArray();
     private static readonly string[] SaddlebagNames = InventoryScanner.SaddlebagContainers.Select(bag => bag.ToString()).ToArray();
-    private const int PlayerBagSlots = 140;
+    internal const int PlayerBagSlots = 140;
     private const int SaddlebagSlots = 140;
-    private const int RetainerSlots = 175;
+    internal const int RetainerSlots = 175;
     private static readonly long PollTicks = Stopwatch.Frequency / 4;
 
     private readonly StateRepository state;
@@ -605,6 +605,28 @@ public sealed class CourierSession
         }
         plan =(runtime.Revision, stowagePlan.Id, peers, built);
         return built;
+    }
+
+    /// <summary>
+    /// The supply courier plan a market run of <paramref name="listingPlan"/> would execute for these transfers, built
+    /// exactly as the multi-character executor builds it; null without transfers or when planning fails.
+    /// </summary>
+    internal CourierPlan? SupplyPlan(QuartermasterRuntimeSnapshot runtime, ListingPlan listingPlan, IReadOnlyList<MultiCharacterSupplyTransfer> transfers)
+    {
+        if (transfers.Count == 0)
+            return null;
+        var settings = runtime.State.Courier with { ReturnOwner = false };
+        var carrier = Link.Peers.FirstOrDefault(peer => CourierPlanner.Exact(peer.Character, settings.Carrier))?.Bags;
+        try
+        {
+            return RQ.Operations.MultiCharacterSupplyCourier.Build(listingPlan, transfers, Locations(runtime), carrier, settings,
+                metadata, WorldRegion, runtime.Owner);
+        }
+        catch (Exception exception)
+        {
+            Warn?.Invoke($"Supply courier planning failed for listing plan {listingPlan.Id}: {exception}");
+            return null;
+        }
     }
 
     private (long Revision, IReadOnlyList<CourierLocation> Locations)? located;
