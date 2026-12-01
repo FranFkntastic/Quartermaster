@@ -472,13 +472,14 @@ internal sealed partial class ListingMarketView
 
     /// <summary>How many ladder lines the Board card shows before it scrolls: the half line hints at more.</summary>
     private const float LadderVisibleLines = 7.5f;
+    private const float LadderCustomLines = 3.5f;
 
     /// <summary>
     /// The Board card's ladder, <paramref name="width"/> wide: every competitor in price order (identical ones collapsed,
     /// those under your Floor in amber) with your terraces interleaved on a subtle fill and their terrace as a chip.
     /// Scrolls past <see cref="LadderVisibleLines"/> lines.
     /// </summary>
-    private void DrawBoardLadder(Figure f, float width)
+    private void DrawBoardLadder(Figure f, float width, float maxLines)
     {
         var mine = f.Mine;
         var competitors = Collapsed(f);
@@ -497,7 +498,7 @@ internal sealed partial class ListingMarketView
         var s = ImGuiHelpers.GlobalScale;
         var world = WorldColumn;
         var row = ImGui.GetTextLineHeight() + (2 * ImGui.GetStyle().CellPadding.Y);
-        var shown = lines.Count > LadderVisibleLines + .5f ? LadderVisibleLines : lines.Count;
+        var shown = lines.Count > maxLines ? maxLines : lines.Count;
         if (!ImGui.BeginTable("board-ladder", world ? 4 : 3, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.ScrollY,
                 new Vector2(width, (shown * row) + (2 * s)))) return;
         ImGui.TableSetupColumn("price", ImGuiTableColumnFlags.WidthFixed);

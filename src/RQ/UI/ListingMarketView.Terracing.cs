@@ -608,11 +608,18 @@ internal sealed partial class ListingMarketView
 
     /// <summary>
     /// The Board card body for the focused row: its header (item, quality; scope · age), its board ladder, and the Custom
-    /// editor when its Profile is Custom. Empty without a focus.
+    /// editor when its Profile is Custom. Without a focus it takes the first item. Beside the other cards the ladder
+    /// fills down to <paramref name="ladderBottom"/> (a screen Y); a Custom item's ladder stays short so its editor fits.
     /// </summary>
-    internal void DrawBoardCardBody(float width)
+    internal void DrawBoardCardBody(float width, float ladderBottom = 0)
     {
-        if (focused is not { } key || session.Draft is null) return;
+        if (session.Draft is null) return;
+        if (focused is null && Rows() is { Length: > 0 } all)
+        {
+            focused = all[0].Key;
+            focusedWho = null;
+        }
+        if (focused is not { } key) return;
         var s = ImGuiHelpers.GlobalScale;
         var row = Rows().FirstOrDefault(r => r.Key == key);
         var pair = key.Pair;
@@ -620,14 +627,21 @@ internal sealed partial class ListingMarketView
         if (row is null && figure is null) return;
         var name = row?.Name ?? figure!.Mine.ItemName;
         var age = figure?.Timestamp is > 0 ? Age(figure.Timestamp.Value) + " ago" : null;
-        TerraceEditor.CardHeader($"{name} {key.Label}", string.Join(" · ", new[] { snapshot?.Label, age }.Where(p => !string.IsNullOrEmpty(p))), width);
+        TerraceEditor.CardHeader($"{name} {key.Label}", age, width);
+        var state = State(key.ItemId, key.Quality);
         if (figure is not null && figure.Mine.UnitPrice.IsKnown)
         {
             ImGui.Dummy(new Vector2(0, 2 * s));
             if (figure.Reason is { } reason) ImGui.TextDisabled(reason);
-            else DrawBoardLadder(figure, width);
+            else
+            {
+                var line = ImGui.GetTextLineHeight() + (2 * ImGui.GetStyle().CellPadding.Y);
+                var lines = state.Override?.Spec is not null ? LadderCustomLines
+                    : ladderBottom > 0 ? Math.Max(LadderCustomLines, (ladderBottom - ImGui.GetCursorScreenPos().Y - (2 * s)) / line)
+                    : LadderVisibleLines;
+                DrawBoardLadder(figure, width, lines);
+            }
         }
-        var state = State(key.ItemId, key.Quality);
         if (state.Override?.Spec is not { } spec) return;
         Divider(width);
         // At full width (the narrow fallback) the editor keeps a card's width rather than stretching across the dock.

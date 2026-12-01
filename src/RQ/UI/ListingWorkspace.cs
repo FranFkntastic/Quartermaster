@@ -594,13 +594,16 @@ internal sealed class ListingWorkspace
         var pad = TerraceEditor.CardPadding.Y;
         if (planWidth + gap + tableMin + gap + boardWidth <= width)
         {
-            var height = Math.Max(tableHeight, Math.Max(planCardHeight, boardCardHeight));
+            // The Board card fills the row the other two set, and only a Custom item's editor can make the row taller.
+            var shared = Math.Max(tableHeight, planCardHeight);
+            var height = Math.Max(shared, boardCardHeight);
+            var ladderBottom = ImGui.GetCursorScreenPos().Y + shared - pad;
             var pin = ImGui.GetCursorScreenPos().Y + height - pad;
             TerraceEditor.Card("plan", planWidth, inner => DrawPlanDefaultCard(draft, inner, pin), height);
             ImGui.SameLine(0, gap);
             market.DrawItemZone(width - planWidth - boardWidth - (2 * gap), height);
             ImGui.SameLine(0, gap);
-            boardCardHeight = TerraceEditor.Card("board", boardWidth, market.DrawBoardCardBody, height);
+            boardCardHeight = TerraceEditor.Card("board", boardWidth, inner => market.DrawBoardCardBody(inner, ladderBottom), height);
             return;
         }
         if (planWidth + gap + tableMin <= width)
@@ -616,7 +619,7 @@ internal sealed class ListingWorkspace
             TerraceEditor.Card("plan", width, inner => DrawPlanDefaultCard(draft, inner));
             market.DrawItemZone(width, tableHeight);
         }
-        TerraceEditor.Card("board", width, market.DrawBoardCardBody);
+        TerraceEditor.Card("board", width, inner => market.DrawBoardCardBody(inner));
         boardCardHeight = 0;
     }
 
