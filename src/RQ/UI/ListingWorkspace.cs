@@ -650,17 +650,20 @@ internal sealed class ListingWorkspace
             ImGui.SetCursorScreenPos(new Vector2(top.X + width - sideWidth, top.Y));
             ImGui.BeginGroup();
         }
-        if (n > 1) planTerraceEditor.DrawRoundingAndLayout(facts.LayoutApplies, side, registry);
-        facts = PlanFacts(draft);
+        // The anchor sample alone can resolve flat (one slot) while the default still terraces other items.
         var spec = session.Draft?.DefaultTerrace;
-        var terraced = spec is { IsFlat: false } && n > 1;
+        var terraced = spec is { IsFlat: false };
+        if (terraced) planTerraceEditor.DrawRoundingAndLayout(facts.LayoutApplies, side, registry);
+        facts = PlanFacts(draft);
+        spec = session.Draft?.DefaultTerrace;
+        terraced = spec is { IsFlat: false };
         if (terraced && samples.Count > 0)
         {
             if (!columns) ListingMarketView.Divider(width);
             foreach (var (name, floor, slots) in samples)
             {
                 var steps = PriceTerracePlanner.Staircase(floor, spec, slots, PriceTerracePlanner.Resolve(floor, spec, slots));
-                if (steps.Count > 0) DrawSampleCard(name, floor, steps, side);
+                if (steps.Count > 1) DrawSampleCard(name, floor, steps, side);
             }
         }
         var inheriting = facts.ApplyChanges ? facts.Inheriting : 0;
