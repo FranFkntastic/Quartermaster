@@ -547,15 +547,18 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
         Dashes(new Vector2(min.X, max.Y), min);
     }
 
+    /// <summary>A <see cref="Card"/>'s inner padding.</summary>
+    internal static Vector2 CardPadding => new(10 * Scale, 8 * Scale);
+
     /// <summary>
     /// A bordered card <paramref name="width"/> wide on a slightly raised background, sized to what
-    /// <paramref name="body"/> draws (given its inner width). The background goes on a lower draw channel once the body
-    /// is measured, so the card never lags its content.
+    /// <paramref name="body"/> draws (given its inner width) and at least <paramref name="minHeight"/> tall. The
+    /// background goes on a lower draw channel once the body is measured, so the card never lags its content. Returns the
+    /// height the body needed, padding included.
     /// </summary>
-    internal static void Card(string id, float width, Action<float> body)
+    internal static float Card(string id, float width, Action<float> body, float minHeight = 0)
     {
-        var s = Scale;
-        var pad = new Vector2(10 * s, 8 * s);
+        var pad = CardPadding;
         var origin = ImGui.GetCursorScreenPos();
         var draw = ImGui.GetWindowDrawList();
         draw.ChannelsSplit(2);
@@ -567,7 +570,8 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
         body(width - (2 * pad.X));
         ImGui.EndGroup();
         ImGui.PopID();
-        var bottom = ImGui.GetItemRectMax().Y + pad.Y;
+        var needed = ImGui.GetItemRectMax().Y + pad.Y - origin.Y;
+        var bottom = origin.Y + Math.Max(needed, minHeight);
         ImGui.SetCursorScreenPos(new Vector2(origin.X, bottom));
         ImGui.Dummy(new Vector2(width, 0));
         ImGui.EndGroup();
@@ -577,6 +581,7 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
         draw.AddRectFilled(origin, max, StyleColor(ImGuiCol.FrameBg, .5f), rounding);
         draw.AddRect(origin, max, StyleColor(ImGuiCol.Border), rounding);
         draw.ChannelsMerge();
+        return needed;
     }
 
     /// <summary>A card header: <paramref name="title"/> left, <paramref name="sub"/> dim and right-aligned.</summary>
@@ -726,24 +731,32 @@ internal sealed class TerraceEditor(string bridgeId, bool planLevel)
         return lines;
     }
 
+    /// <summary>A <see cref="DrawStairChart"/>'s default height.</summary>
+    internal static float StairChartHeight => (44 * Scale) + ImGui.GetTextLineHeight();
+
     /// <summary>
-    /// A staircase bar chart in an inset panel: one bar per terrace, its width the slot share, its height rising with the
-    /// price between <paramref name="low"/> and <paramref name="high"/>, and its short price above it when it fits.
+    /// A staircase bar chart, in its own inset panel when <paramref name="framed"/>: one bar per terrace, its width the
+    /// slot share, its height rising with the price between <paramref name="low"/> and <paramref name="high"/>, and its
+    /// short price above it when it fits. <paramref name="height"/> 0 is the default height.
     /// </summary>
-    internal static void DrawStairChart(IReadOnlyList<PriceTerrace> terraces, int low, int high, float width)
+    internal static void DrawStairChart(IReadOnlyList<PriceTerrace> terraces, int low, int high, float width,
+        float height = 0, bool framed = true)
     {
         var s = Scale;
         var line = ImGui.GetTextLineHeight();
-        var height = 44 * s + line;
+        if (height <= 0) height = StairChartHeight;
         var origin = ImGui.GetCursorScreenPos();
         ImGui.Dummy(new Vector2(width, height));
         var draw = ImGui.GetWindowDrawList();
         var rounding = ImGui.GetStyle().FrameRounding;
-        draw.AddRectFilled(origin, origin + new Vector2(width, height), InsetBg, rounding);
-        draw.AddRect(origin, origin + new Vector2(width, height), InsetBorder, rounding);
+        if (framed)
+        {
+            draw.AddRectFilled(origin, origin + new Vector2(width, height), InsetBg, rounding);
+            draw.AddRect(origin, origin + new Vector2(width, height), InsetBorder, rounding);
+        }
         var total = terraces.Sum(t => t.Slots);
         if (total <= 0) return;
-        var pad = 6 * s;
+        var pad = framed ? 6 * s : 0;
         var foot = origin.Y + height - (4 * s);
         var room = height - (4 * s) - line - (4 * s);
         var x = origin.X + pad;

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text.Json;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Franthropy.Dalamud.AgentBridge;
 using Franthropy.FFXIV.Filtering;
@@ -88,7 +89,8 @@ internal sealed class ListingMarketView
         }
     }
 
-    internal void DrawToolbar(QuartermasterRuntimeSnapshot runtime, IReadOnlyList<ListingRetainerRow> rows)
+    /// <summary>Follows the listings, lands finished reads, schedules the next one and rebuilds the cells; draws nothing.</summary>
+    internal void Update(QuartermasterRuntimeSnapshot runtime, IReadOnlyList<ListingRetainerRow> rows)
     {
         if (listingsRevision != runtime.ListingsRevision || !ReferenceEquals(projected, rows))
         {
@@ -117,24 +119,6 @@ internal sealed class ListingMarketView
             }
             read = null;
         }
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Refresh market")) { force = true; Interlocked.Exchange(ref dirty, 1); }
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(145);
-        if (ImGui.BeginCombo("##market-scope", snapshot?.Scopes.FirstOrDefault(s => s.Key == snapshot.Key)?.Label
-            ?? preference ?? (snapshot?.Error == null ? "…" : "No data")))
-        {
-            foreach (var scope in snapshot?.Scopes ?? [])
-                if (ImGui.Selectable(scope.Label + "###" + scope.Key, scope.Key == snapshot?.Key))
-                {
-                    config.MarketScopesByOwner[ownerKey] = preference = scope.Key;
-                    save();
-                    interest = new(preference, interest!.Ids);
-                    Invalidate();
-                }
-            ImGui.EndCombo();
-        }
-        if (snapshot?.Error is { } error && ImGui.IsItemHovered()) ImGui.SetTooltip(error);
         var now = Environment.TickCount64;
         if (read == null && (Interlocked.Exchange(ref dirty, 0) != 0 || now >= nextRead))
         {
@@ -149,8 +133,91 @@ internal sealed class ListingMarketView
             Rebuild(runtime, rows);
             projected = rows;
         }
-        if (oldest > 0) { ImGui.SameLine(); ImGui.TextDisabled(Age(oldest) + " ago"); }
         homeWorld = runtime.Owner.HomeWorldName;
+    }
+
+    private void Refresh() { force = true; Interlocked.Exchange(ref dirty, 1); }
+
+    private static float ScopeWidth => 145 * ImGuiHelpers.GlobalScale;
+
+    private static string RefreshGlyph => FontAwesomeIcon.Sync.ToIconString();
+
+    /// <summary>The refresh half's width: the data age (when known), the refresh glyph, and frame padding.</summary>
+    private float RefreshWidth()
+    {
+        ImGui.PushFont(UiBuilder.IconFont);
+        var glyph = ImGui.CalcTextSize(RefreshGlyph).X;
+        ImGui.PopFont();
+        var age = oldest > 0 ? ImGui.CalcTextSize(Age(oldest)).X + (5 * ImGuiHelpers.GlobalScale) : 0;
+        return age + glyph + (ImGui.GetStyle().FramePadding.X * 2);
+    }
+
+    /// <summary>Width of <see cref="DrawScopeControl"/>.</summary>
+    internal float ScopeControlWidth() => ScopeWidth + ImGuiHelpers.GlobalScale + RefreshWidth();
+
+    /// <summary>
+    /// The market scope combo with the refresh button joined to its right: the data age and a refresh glyph. One frame
+    /// high, so it shares a row with the search box.
+    /// </summary>
+    internal void DrawScopeControl()
+    {
+        var s = ImGuiHelpers.GlobalScale;
+        var style = ImGui.GetStyle();
+        var height = ImGui.GetFrameHeight();
+        var origin = ImGui.GetCursorScreenPos();
+        var refreshWidth = RefreshWidth();
+        var right = origin + new Vector2(ScopeWidth + s, 0);
+        var hoverable = ImGui.IsWindowHovered();
+        var scopeHovered = hoverable && ImGui.IsMouseHoveringRect(origin, origin + new Vector2(ScopeWidth, height));
+        var refreshHovered = hoverable && ImGui.IsMouseHoveringRect(right, right + new Vector2(refreshWidth, height));
+        // Both halves share one frame: rounded on the outer corners only, split by a hairline of the window background.
+        var draw = ImGui.GetWindowDrawList();
+        draw.AddRectFilled(origin, origin + new Vector2(ScopeWidth, height),
+            ImGui.GetColorU32(scopeHovered ? ImGuiCol.FrameBgHovered : ImGuiCol.FrameBg), style.FrameRounding, ImDrawFlags.RoundCornersLeft);
+        draw.AddRectFilled(right, right + new Vector2(refreshWidth, height),
+            ImGui.GetColorU32(refreshHovered ? ImGuiCol.FrameBgHovered : ImGuiCol.FrameBg), style.FrameRounding, ImDrawFlags.RoundCornersRight);
+
+        ImGui.PushStyleColor(ImGuiCol.FrameBg, Vector4.Zero);
+        ImGui.PushStyleColor(ImGuiCol.FrameBgHovered, Vector4.Zero);
+        ImGui.PushStyleColor(ImGuiCol.FrameBgActive, Vector4.Zero);
+        ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Zero);
+        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, Vector4.Zero);
+        ImGui.SetNextItemWidth(ScopeWidth);
+        var open = ImGui.BeginCombo("##market-scope", snapshot?.Scopes.FirstOrDefault(scope => scope.Key == snapshot.Key)?.Label
+            ?? preference ?? (snapshot?.Error == null ? "…" : "No data"));
+        ImGui.PopStyleColor(5);
+        if (open)
+        {
+            foreach (var scope in snapshot?.Scopes ?? [])
+                if (ImGui.Selectable(scope.Label + "###" + scope.Key, scope.Key == snapshot?.Key))
+                {
+                    config.MarketScopesByOwner[ownerKey] = preference = scope.Key;
+                    save();
+                    interest = new(preference, interest!.Ids);
+                    Invalidate();
+                }
+            ImGui.EndCombo();
+        }
+        if (snapshot?.Error is { } error && ImGui.IsItemHovered()) ImGui.SetTooltip(error);
+
+        // The age and glyph are drawn first; the hit target last, so the tooltip and bridge registration bind to it.
+        var color = ImGui.GetColorU32(refreshHovered ? ImGuiCol.Text : ImGuiCol.TextDisabled);
+        var x = right.X + style.FramePadding.X;
+        var y = right.Y + style.FramePadding.Y;
+        if (oldest > 0)
+        {
+            var age = Age(oldest);
+            draw.AddText(new Vector2(x, y), color, age);
+            x += ImGui.CalcTextSize(age).X + (5 * s);
+        }
+        ImGui.PushFont(UiBuilder.IconFont);
+        draw.AddText(new Vector2(x, right.Y + ((height - ImGui.GetTextLineHeight()) / 2)), color, RefreshGlyph);
+        ImGui.PopFont();
+        ImGui.SetCursorScreenPos(right);
+        if (ImGui.InvisibleButton("##market-refresh", new Vector2(refreshWidth, height))) Refresh();
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Refresh market");
+        Registry?.RegisterLastButton("quartermaster.listings.market.refresh", "Refresh market", true, Refresh,
+            oldest > 0 ? Age(oldest) + " ago" : "No data");
     }
 
     private static string Age(long stamp)
@@ -466,9 +533,39 @@ internal sealed class ListingMarketView
             reprice, listed, surfaces.Sum(s => s.Surface.Slots));
     }
 
+    /// <summary>Whether the selected item's Profile is Custom: its card then carries the Custom fields column.</summary>
+    internal bool SelectedCustom => selectedFigure is { } f && session.Draft is not null &&
+        State(Pair(f.Mine).ItemId, ListingRetainerProjection.Quality(f.Mine)).Override?.Spec is not null;
+
+    // The item card's columns in ems: the ladder column's least width, and the narrowest Custom and staircase columns.
+    private const float LadderColumnEm = 21, CustomColumnEm = 17, ChartColumnEm = 14;
+    private static float FloorInputWidth => 96 * ImGuiHelpers.GlobalScale;
+
+    /// <summary>The ladder column's width, widened when the Floor or Profile row beneath the ladder needs more.</summary>
+    private static float LadderColumnWidth(int slots)
+    {
+        var style = ImGui.GetStyle();
+        var label = Math.Max(ImGui.CalcTextSize($"Floor ({slots} slots)").X, ImGui.CalcTextSize($"All {slots} slots").X);
+        var floorRow = label + FloorInputWidth + ImGui.CalcTextSize("Set").X + (style.FramePadding.X * 2) + (style.ItemSpacing.X * 2);
+        var profileRow = ImGui.CalcTextSize("Profile").X + (8 * ImGuiHelpers.GlobalScale) +
+            TerraceEditor.SegmentWidth(["Plan default", "Custom", "Flat"]);
+        return Math.Max(LadderColumnEm * ImGui.GetFontSize(), Math.Max(floorRow, profileRow));
+    }
+
+    /// <summary>The narrowest item card body that still lays its columns side by side; 0 without a selection.</summary>
+    internal float ItemCardMinWidth()
+    {
+        if (selectedFigure is not { } f || session.Draft is null) return 0;
+        var em = ImGui.GetFontSize();
+        var state = State(Pair(f.Mine).ItemId, ListingRetainerProjection.Quality(f.Mine));
+        return LadderColumnWidth(state.Count) + em + (state.Override?.Spec is not null ? (CustomColumnEm + 1) * em : 0) +
+            (ChartColumnEm * em);
+    }
+
     /// <summary>
-    /// The Terracing panel's item card body: the selected item's header and ladder, its Floor with Set, the Profile choice,
-    /// the Custom fields and curve, each character's staircase, and what Set would change. Empty without a selection.
+    /// The Terracing panel's item card body: the selected item's header, then its ladder with the Floor, Set and Profile
+    /// beneath, the Custom fields and curve (Custom only), and each character's staircase with what Set would change.
+    /// Those sit side by side as columns when <paramref name="width"/> allows, else stack. Empty without a selection.
     /// </summary>
     internal void DrawSelectedItem(float width)
     {
@@ -484,23 +581,31 @@ internal sealed class ListingMarketView
         TerraceEditor.CardHeader($"{listed.ItemName} {(pair.Hq ? "HQ" : "NQ")}",
             string.Join(" · ", new[] { snapshot?.Label, age }.Where(p => !string.IsNullOrEmpty(p))), width);
         ImGui.Dummy(new Vector2(0, 2 * s));
-        DrawLadder(f, listed, width);
 
         var itemId = pair.ItemId;
         var quality = ListingRetainerProjection.Quality(listed);
         var state = State(itemId, quality);
+        var em = ImGui.GetFontSize();
+        var custom = state.Override?.Spec is not null;
+        var ladderWidth = LadderColumnWidth(state.Count);
+        var columns = width >= ladderWidth + em + (custom ? (CustomColumnEm + 1) * em : 0) + (ChartColumnEm * em);
+        if (!columns) ladderWidth = width;
+        var top = ImGui.GetCursorScreenPos();
+        if (columns) ImGui.BeginGroup();
+        DrawLadder(f, listed, ladderWidth);
+
         var typed = ListingPlanInput.Commit(input, ListingPlanInput.MaxUnitPrice);
         // Previews follow what is typed; an empty input means the item's current Floor.
         var floor = typed > 0 ? typed : state.Current > 0 ? state.Current : (int)Math.Clamp(listed.UnitPrice.Value, 1, ListingPlanInput.MaxUnitPrice);
         var terraced = !PriceTerracePlanner.Resolve(floor, state.Effective, state.Largest).IsFlat;
-        Divider(width);
+        Divider(ladderWidth);
         // An item the plan holds no slots of has no price to set, only its terracing profile to choose ahead of time.
         if (state.Count > 0)
         {
             ImGui.AlignTextToFramePadding();
             ImGui.TextDisabled(terraced ? $"Floor ({state.Count} slots)" : $"All {state.Count} slots");
             ImGui.SameLine();
-            ImGui.SetNextItemWidth(96 * s);
+            ImGui.SetNextItemWidth(FloorInputWidth);
             var enter = ImGui.InputTextWithHint("##all-slots-price", state.Current > 0 ? state.Current.ToString("N0") : string.Empty, ref input, 16,
                 ImGuiInputTextFlags.EnterReturnsTrue);
             Registry?.RegisterLastAction("quartermaster.listings.market.floor", "Floor price to Set for this item (gil); empty uses the current Floor",
@@ -557,7 +662,7 @@ internal sealed class ListingMarketView
             }
         }
         ImGui.Dummy(new Vector2(0, 2 * s));
-        TerraceEditor.RowLabel("Profile", width, TerraceEditor.SegmentWidth(options));
+        TerraceEditor.RowLabel("Profile", ladderWidth, TerraceEditor.SegmentWidth(options));
         if (TerraceEditor.Segment("terrace-profile", options, Array.IndexOf(options, choice)) is { } chosen) Choose(options[chosen]);
         Registry?.RegisterLastAction("quartermaster.listings.market.terrace-profile", "How this item terraces",
             AgentBridgeUiControlKind.Select, true, false, string.Join(" | ", options.Select(o => o == choice ? $"[{o}]" : o)),
@@ -571,19 +676,46 @@ internal sealed class ListingMarketView
                 return AgentBridgeUiActionResult.Ok($"{option} chosen; Set writes it into the plan.");
             });
 
-        state = State(itemId, quality);
-        if (state.Override?.Spec is { } custom)
+        var bottom = top.Y;
+        if (columns)
         {
-            itemEditor.Sync((itemId, quality), custom, spec => session.SetItemTerraceOverride(itemId, quality, spec), floor, state.Largest);
-            ImGui.Dummy(new Vector2(0, 2 * s));
-            itemEditor.DrawFields(Registry, width);
+            ImGui.EndGroup();
+            bottom = ImGui.GetItemRectMax().Y;
+        }
+        // The Custom and staircase columns share what the ladder column leaves, evenly.
+        var rest = width - ladderWidth - em;
+        var customWidth = columns && custom ? MathF.Floor((rest - em) / 2) : width;
+        var chartWidth = columns ? rest - (custom ? customWidth + em : 0) : width;
+
+        state = State(itemId, quality);
+        // A Profile switched this frame gains or loses its Custom column on the next.
+        if (state.Override?.Spec is { } customSpec && (!columns || custom))
+        {
+            itemEditor.Sync((itemId, quality), customSpec, spec => session.SetItemTerraceOverride(itemId, quality, spec), floor, state.Largest);
+            if (columns)
+            {
+                ImGui.SetCursorScreenPos(new Vector2(top.X + ladderWidth + em, top.Y));
+                ImGui.BeginGroup();
+            }
+            else ImGui.Dummy(new Vector2(0, 2 * s));
+            itemEditor.DrawFields(Registry, customWidth);
             var n = itemEditor.Resolution.Terraces;
-            itemEditor.DrawShape(n, state.Largest, width, Registry);
-            if (n > 1) itemEditor.DrawRoundingAndLayout(state.LayoutApplies, width, Registry);
+            itemEditor.DrawShape(n, state.Largest, customWidth, Registry);
+            if (n > 1) itemEditor.DrawRoundingAndLayout(state.LayoutApplies, customWidth, Registry);
+            if (columns)
+            {
+                ImGui.EndGroup();
+                bottom = Math.Max(bottom, ImGui.GetItemRectMax().Y);
+            }
             state = State(itemId, quality);
         }
         if (state.Surfaces.Count == 0) return;
         var view = Preview(state, pair, floor);
+        if (columns)
+        {
+            DrawStairColumn(view, floor, new Vector2(top.X + width - chartWidth, top.Y), chartWidth, bottom - top.Y);
+            return;
+        }
         if (!view.Resolution.IsFlat)
             foreach (var (name, steps) in view.Characters)
             {
@@ -595,6 +727,53 @@ internal sealed class ListingMarketView
         if (view.Listed == 0) return;
         if (view.Reprice == 0) ImGui.TextColored(QuartermasterPalette.Green, $"Matches all {view.Listed} listed slots");
         else ImGui.TextColored(QuartermasterPalette.Info, $"Reprices {view.Reprice} of {view.Total} slots");
+    }
+
+    /// <summary>
+    /// The item card's staircase column: one inset panel at <paramref name="origin"/> holding each character's chart and
+    /// steps, then what Set would change, at least <paramref name="minHeight"/> tall. A lone chart grows to fill it.
+    /// </summary>
+    private static void DrawStairColumn(ItemPreview view, int floor, Vector2 origin, float width, float minHeight)
+    {
+        var s = ImGuiHelpers.GlobalScale;
+        var charts = view.Resolution.IsFlat ? [] : view.Characters;
+        if (charts.Length == 0 && view.Listed == 0) return;
+        var pad = new Vector2(8 * s, 6 * s);
+        var inner = width - (2 * pad.X);
+        var line = ImGui.GetTextLineHeight();
+        var spacing = ImGui.GetStyle().ItemSpacing.Y;
+        var named = charts.Length > 1;
+        var chart = TerraceEditor.StairChartHeight;
+        // The same item heights and spacings the flow below lays out.
+        var natural = -spacing + (view.Listed > 0 ? line + spacing : 0);
+        foreach (var (_, steps) in charts)
+        {
+            var lines = TerraceEditor.StepsTextLines(steps, true, inner);
+            natural += (named ? line + spacing : 0) + chart + spacing + (lines * (line + spacing));
+        }
+        natural = Math.Max(0, natural);
+        var height = Math.Max(minHeight, natural + (2 * pad.Y));
+        if (charts.Length == 1) chart += height - (2 * pad.Y) - natural;
+        var draw = ImGui.GetWindowDrawList();
+        var rounding = ImGui.GetStyle().FrameRounding;
+        draw.AddRectFilled(origin, origin + new Vector2(width, height), TerraceEditor.InsetBg, rounding);
+        draw.AddRect(origin, origin + new Vector2(width, height), TerraceEditor.InsetBorder, rounding);
+        ImGui.SetCursorScreenPos(origin + pad);
+        ImGui.BeginGroup();
+        foreach (var (name, steps) in charts)
+        {
+            if (named) ImGui.TextDisabled(name);
+            TerraceEditor.DrawStairChart(steps, floor, view.High, inner, chart, framed: false);
+            TerraceEditor.DrawStepsText(steps, true, inner, ImGui.GetStyle().Colors[(int)ImGuiCol.Text]);
+        }
+        if (view.Listed > 0)
+        {
+            if (view.Reprice == 0) ImGui.TextColored(QuartermasterPalette.Green, $"Matches all {view.Listed} listed slots");
+            else ImGui.TextColored(QuartermasterPalette.Info, $"Reprices {view.Reprice} of {view.Total} slots");
+        }
+        ImGui.EndGroup();
+        ImGui.SetCursorScreenPos(origin);
+        ImGui.Dummy(new Vector2(width, height));
     }
 
     /// <summary>A thin rule across a card's inner width.</summary>
