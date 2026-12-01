@@ -833,7 +833,7 @@ public sealed class CourierSession
             var items = group.Select(refusal => $"{Units(refusal)}{refusal.Name} (needs {Slots(refusal.SlotsNeeded!.Value)})");
             // Each line sees the room the lines before it left, so the least of them is what the last one found.
             var free = group.Min(refusal => refusal.FreeSlots!.Value);
-            parts.Add($"{Container(runtime, first.Destination, first.To, "the destination")} is full: {string.Join(", ", items)}; " +
+            parts.Add($"{Container(runtime, first.Destination, first.To, "the destination")} {(first.To is { Retainer: null } ? "are" : "is")} full: {string.Join(", ", items)}; " +
                 $"{Slots(free)} free{Claimed(group.Max(refusal => refusal.FreeSlotsObserved), free)}");
         }
         return string.Join("; ", parts.Distinct(StringComparer.Ordinal));
