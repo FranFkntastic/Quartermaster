@@ -328,8 +328,10 @@ internal sealed class ListingWorkspace
         ImGui.SameLine(0, 0);
         timings.Section("market run pane");
         if (ImGui.BeginChild("RQMarketRun", new Vector2(runWidth, height), false))
+        {
             runPane.CharacterFilter = characterFilter;
             runPane.Draw(runtime, session, all, workbench.SelectedListingRetainerId);
+        }
         ImGui.EndChild();
         if (dock <= 0) return;
 

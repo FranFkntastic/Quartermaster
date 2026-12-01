@@ -24,13 +24,25 @@ internal sealed partial class MarketRunPane
     private const string PickerPopup = "reserve-home-picker";
     private const string MenuPopup = "reserve-item-menu";
 
-    private readonly DalamudDestinationList destinations = new("RQReserveHomes", DalamudDestinationListStyle.Default with
+    // A multi-character plan's incoming units arrive by courier (teal); a one-character plan only stows its own bags (green).
+    private readonly DalamudDestinationList courierDestinations = new("RQReserveHomes", DalamudDestinationListStyle.Default with
     {
         Incoming = QuartermasterPalette.Courier,
         Warning = QuartermasterPalette.Amber,
         Suggest = QuartermasterPalette.Run,
         Source = QuartermasterPalette.Courier,
     });
+    private readonly DalamudDestinationList stowDestinations = new("RQReserveHomesLocal", DalamudDestinationListStyle.Default with
+    {
+        Incoming = QuartermasterPalette.Green,
+        Warning = QuartermasterPalette.Amber,
+        Suggest = QuartermasterPalette.Run,
+        Source = QuartermasterPalette.Courier,
+    });
+    private DalamudDestinationList destinations => MultiCharacter ? courierDestinations : stowDestinations;
+    private Vector4 IncomingColor => MultiCharacter ? QuartermasterPalette.Courier : QuartermasterPalette.Green;
+    // D7: the reserve homes the Market tab reads and writes are the placement rule of the active plan's owner, whoever is logged in.
+    private OwnerScope placementOwner = new();
     private readonly TableSelectionModel<string> selection = new(StringComparer.Ordinal);
     private readonly DalamudSelectionBar bulkBar = new("RQReserveBulkBar");
     private readonly Dictionary<(uint ItemId, ItemQualityPolicy Quality), string> itemKeys = [];
@@ -95,8 +107,9 @@ internal sealed partial class MarketRunPane
     private string RetainerName(QuartermasterRuntimeSnapshot runtime, OwnerScope character, ulong retainer, MarketRunItem item) =>
         Containers(runtime, character, item).FirstOrDefault(c => c.Retainer == retainer)?.Name ?? CourierSession.ContainerLabel(runtime, retainer);
 
-    private static IReadOnlyList<PlacementHome> Homes(QuartermasterRuntimeSnapshot runtime, MarketRunItem item) =>
-        PlacementCatalog.Find(runtime.State, runtime.Owner, item.ItemId, item.Quality)?.Homes ?? [];
+    /// <summary>The item's ranked homes: the plan owner's rule (D7), each home on its own character.</summary>
+    private IReadOnlyList<PlacementHome> Homes(QuartermasterRuntimeSnapshot runtime, MarketRunItem item) =>
+        PlacementCatalog.Find(runtime.State, placementOwner, item.ItemId, item.Quality)?.Homes ?? [];
 
     /// <summary>Applies one placement operation to the item's homes and saves it when it changed anything.</summary>
     private void Place(QuartermasterRuntimeSnapshot runtime, ListingPlanDraftSession session, MarketRunItem item,
@@ -106,7 +119,7 @@ internal sealed partial class MarketRunPane
         var holdings = operation == PlacementOperation.UseCurrentHolders ? Holdings(runtime, item) : null;
         var next = ReservePlacement.Operate(operation, current, character, retainer, cap, holdings);
         if (!ReservePlacement.Same(current, next))
-            session.SavePlacement(runtime.Owner, item.ItemId, item.ItemName, item.Quality, next);
+            session.SavePlacement(placementOwner, item.ItemId, item.ItemName, item.Quality, next);
     }
 
     private List<PlacementHolding> Holdings(QuartermasterRuntimeSnapshot runtime, MarketRunItem item) =>
@@ -262,7 +275,7 @@ internal sealed partial class MarketRunPane
         var reserve = draft.Reserves.FirstOrDefault(r => r.ItemId == item.ItemId && r.Quality == item.Quality);
         DrawReserve(item, Flow(item), reserve, session, layout);
         ImGui.TableNextColumn();
-        DrawArrives(flow);
+        DrawArrives(runtime, flow);
         ImGui.TableNextColumn();
         DrawCraft(item, noProject.Contains((item.ItemId, item.Quality)));
         var homes = Homes(runtime, item);
@@ -280,19 +293,32 @@ internal sealed partial class MarketRunPane
         ImGui.PopID();
     }
 
-    /// <summary>Units the run lands in the item's homes ("+N"); the tooltip adds what arrives to be listed and what nothing takes.</summary>
-    private void DrawArrives(ReserveArrivals.Item flow)
+    /// <summary>
+    /// Units the run lands in the item's homes ("+N"); the tooltip adds what arrives to be listed, what nothing takes and
+    /// what the courier refuses for another reason. Unknown ("—") when the item's supply plan could not be built.
+    /// </summary>
+    private void DrawArrives(QuartermasterRuntimeSnapshot runtime, ReserveArrivals.Item flow)
     {
-        if (!run.IsComplete) { RightAligned("—", null); return; }
+        if (!run.IsComplete || flow.Unknown)
+        {
+            RightAligned("—", null);
+            if (flow.Unknown && ImGui.IsItemHovered()) ImGui.SetTooltip("No courier plan for this run's supply; arrivals unknown");
+            return;
+        }
         var lines = new List<string>();
         if (flow.HomeBound > 0) lines.Add($"{flow.HomeBound:N0} into homes");
         lines.AddRange(flow.ToList.Select(entry => $"{entry.Units:N0} to list on {entry.Character.CharacterName}"));
         if (flow.Unplaced > 0) lines.Add($"{flow.Unplaced:N0} unplaced");
-        if (flow.HomeBound > 0) RightAligned($"+{flow.HomeBound:N0}", QuartermasterPalette.Courier);
-        else if (flow.Unplaced > 0) RightAligned(flow.Unplaced.ToString("N0"), QuartermasterPalette.Amber);
+        if (flow.Blocked > 0) lines.Add($"{flow.Blocked:N0} held back");
+        lines.AddRange(RefusalLines(runtime, flow));
+        if (flow.HomeBound > 0) RightAligned($"+{flow.HomeBound:N0}", IncomingColor);
+        else if (flow.Unplaced + flow.Blocked > 0) RightAligned((flow.Unplaced + flow.Blocked).ToString("N0"), QuartermasterPalette.Amber);
         else return;
         if (lines.Count > 0 && ImGui.IsItemHovered()) ImGui.SetTooltip(string.Join("\n", lines));
     }
+
+    private IEnumerable<string> RefusalLines(QuartermasterRuntimeSnapshot runtime, ReserveArrivals.Item flow) =>
+        Courier is { } courier ? flow.Refusals.Select(refusal => courier.RefusalDetail(runtime, refusal)).Distinct() : [];
 
     /// <summary>The first home with its rank badge, then "+N" for the rest.</summary>
     private void DrawHomesCell(QuartermasterRuntimeSnapshot runtime, MarketRunItem item, IReadOnlyList<PlacementHome> homes)
@@ -395,7 +421,7 @@ internal sealed partial class MarketRunPane
         new("Cap", DalamudDestinationCell.Custom, 70, DrawCapCell),
         new("Arrives", DalamudDestinationCell.Custom, 58, row =>
         {
-            if (row.Value.Units > 0) RightAligned($"+{row.Value.Units:N0}", row.Exceeded ? QuartermasterPalette.Amber : QuartermasterPalette.Courier);
+            if (row.Value.Units > 0) RightAligned($"+{row.Value.Units:N0}", row.Exceeded ? QuartermasterPalette.Amber : IncomingColor);
             else if (row.Value.Units < 0) RightAligned($"−{-row.Value.Units:N0}", null);
         }) { CarriesUnplaced = true },
         new("Room", DalamudDestinationCell.Room, DalamudDestinationList.RoomWidth() / ImGuiHelpers.GlobalScale),
@@ -444,9 +470,11 @@ internal sealed partial class MarketRunPane
         if (row.Kind != DalamudDestinationRowKind.Destination || drawing is not { Item: { } item } context ||
             row.Value is not { Character: { } character, Retainer: { } retainer }) return;
         void Remove() => Place(context.Runtime, context.Session, item, PlacementOperation.Remove, character, retainer);
+        var text = $"Remove {row.Label} from the homes of {Label(item.ItemName, item.Quality)}";
         if (DalamudRowRemoveButton.Draw("##remove", true)) Remove();
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(text);
         Registry?.RegisterLastButton($"quartermaster.listings.reserves.home.remove.{ItemKey(item)}.{character.LocalContentId}.{retainer}",
-            $"Remove {row.Label} from the homes of {Label(item.ItemName, item.Quality)}", true, Remove);
+            text, true, Remove);
     }
 
     /// <summary>
@@ -464,8 +492,10 @@ internal sealed partial class MarketRunPane
             ImGui.SameLine();
             DrawListed(item, listedBar);
         }
+        foreach (var reason in RefusalLines(runtime, flow))
+            ImGui.TextColored(QuartermasterPalette.Amber, reason);
         var chips = new DalamudChipFlow(ImGui.GetCursorPosX());
-        if (flow.Exception && Fix(runtime, item, homes, flow) is { } fix)
+        if ((flow.Unplaced > 0 || flow.Needs.Count > 0) && Fix(runtime, item, homes, flow) is { } fix)
         {
             var text = $"Add {HomeLabel(runtime, fix.Character, fix.Retainer, fix.Name)} as fallback";
             chips.Next(DalamudUiLayout.ButtonWidth(text));
@@ -617,7 +647,7 @@ internal sealed partial class MarketRunPane
             foreach (var item in chosen)
                 Place(runtime, session, item, operation, character, retainer, cap);
         }
-        bulkBar.Draw(selection.Count, QuartermasterPalette.Info, _ =>
+        bulkBar.Draw(chosen.Length, QuartermasterPalette.Info, _ =>
         {
             var preview = bulkHome is { } home
                 ? HomeLabel(runtime, home.Character, home.Retainer, CourierSession.ContainerLabel(runtime, home.Retainer))

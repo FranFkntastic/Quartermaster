@@ -175,6 +175,7 @@ internal sealed partial class MarketRunPane(Func<uint, uint?> resolveWorkshopPro
         supplyPlan = multi is { SupplyTransfers.Count: > 0 } ? Courier?.SupplyPlan(runtime, view, multi.SupplyTransfers) : null;
         arrivals = ReserveArrivals.Build(supplyPlan, multi?.SupplyTransfers ?? [], Courier?.Locations(runtime) ?? [], localStows);
         planCharacters = PlanCharacters(runtime, view);
+        placementOwner = view.Owner;
         items = MarketRunPresentation.DisplayItems(run, draft);
         destinations.Retain(items.Select(ItemKey));
         selection.Retain(items.Select(ItemKey));
@@ -260,9 +261,9 @@ internal sealed partial class MarketRunPane(Func<uint, uint?> resolveWorkshopPro
         if (MultiCharacter)
         {
             ImGui.SameLine(0, gap);
-            DrawStat(stowKnown && run.IsComplete ? arrivals.HomeBoundUnits.ToString("N0") : "—", "arriving",
+            DrawStat(stowKnown && run.IsComplete && !arrivals.SupplyUnknown ? arrivals.HomeBoundUnits.ToString("N0") : "—", "arriving",
                 QuartermasterPalette.Courier, CourierTooltip());
-            if (run.IsComplete && arrivals.UnplacedUnits > 0)
+            if (run.IsComplete && !arrivals.SupplyUnknown && arrivals.UnplacedUnits > 0)
             {
                 ImGui.SameLine(0, gap);
                 DrawStat(arrivals.UnplacedUnits.ToString("N0"), "unplaced", QuartermasterPalette.Amber, null);

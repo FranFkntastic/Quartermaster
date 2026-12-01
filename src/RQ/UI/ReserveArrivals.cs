@@ -28,8 +28,17 @@ internal sealed class ReserveArrivals
         /// <summary>Units leaving a container on another character's behalf (bags when the retainer is null).</summary>
         public List<(OwnerScope Character, ulong? Retainer, int Units)> Departures { get; } = [];
 
-        /// <summary>Units the plans move that no container takes.</summary>
+        /// <summary>Units the plans move that no container takes: no home, or every home out of room.</summary>
         public int Unplaced { get; set; }
+
+        /// <summary>Units the supply courier refuses for a reason other than room; <see cref="Refusals"/> says why.</summary>
+        public int Blocked { get; set; }
+
+        /// <summary>The supply courier's refusals of this item other than room, each surfaced under its own reason.</summary>
+        public List<Refusal> Refusals { get; } = [];
+
+        /// <summary>The item is supplied by courier but no supply plan could be built: its arrivals are unknown.</summary>
+        public bool Unknown { get; set; }
 
         /// <summary>Slots a refused home retainer would have needed, by retainer id.</summary>
         public Dictionary<ulong, int> Needs { get; } = [];
@@ -39,24 +48,31 @@ internal sealed class ReserveArrivals
         public int Arriving(ulong retainerId) => Homes.GetValueOrDefault(retainerId);
 
         /// <summary>Something the user has to resolve: units with nowhere to go, or a home without room.</summary>
-        public bool Exception => Unplaced > 0 || Needs.Count > 0;
+        public bool Exception => Unplaced > 0 || Blocked > 0 || Needs.Count > 0;
     }
 
     /// <summary>One local stow route: units moving from the logged-in character's bags to its own retainers.</summary>
     internal sealed record LocalStow(uint ItemId, ItemQualityPolicy Quality, string ItemName, OwnerScope Character,
         IReadOnlyList<(ulong Retainer, int Units)> Allocations, int Remaining, int StackSize);
 
-    public static ReserveArrivals Empty { get; } = new([], []);
+    public static ReserveArrivals Empty { get; } = new([], [], false);
+
+    /// <summary>Refusal codes that mean no room: those units count as unplaced; any other refusal blocks them.</summary>
+    internal static bool RoomRefusal(Refusal refusal) => refusal.Code is "DestinationFull" or "BagSlotLimit";
 
     private static readonly Item None = new();
     private readonly Dictionary<(uint ItemId, ItemQualityPolicy Quality), Item> items;
     private readonly Dictionary<ulong, DalamudRoom> rooms;
 
-    private ReserveArrivals(Dictionary<(uint, ItemQualityPolicy), Item> items, Dictionary<ulong, DalamudRoom> rooms)
+    private ReserveArrivals(Dictionary<(uint, ItemQualityPolicy), Item> items, Dictionary<ulong, DalamudRoom> rooms, bool supplyUnknown)
     {
         this.items = items;
         this.rooms = rooms;
+        SupplyUnknown = supplyUnknown;
     }
+
+    /// <summary>The run supplies by courier but no supply plan was built (planning failed, or no courier): totals are unknown.</summary>
+    public bool SupplyUnknown { get; }
 
     public Item For(uint itemId, ItemQualityPolicy quality) => items.GetValueOrDefault((itemId, quality)) ?? None;
 
@@ -97,6 +113,16 @@ internal sealed class ReserveArrivals
         }
 
         var shipped = new Dictionary<(uint, ItemQualityPolicy), int>();
+        var supplyUnknown = supply is null && transfers.Count > 0;
+        // Refusals carry only their line; each supply line names its item variant (MultiCharacterSupplyCourier.LineId).
+        bool LineKey(Guid line, out (uint, ItemQualityPolicy) key)
+        {
+            key = default;
+            if (supply is null || Operations.MultiCharacterSupplyCourier.LineItem(supply.PlanId, line) is not { } found || !keys.Contains(found)) return false;
+            key = found;
+            return true;
+        }
+        var blocked = new HashSet<(uint, ItemQualityPolicy)>();
         if (supply is not null)
         {
             foreach (var shipment in supply.Trips.SelectMany(trip => trip.Manifest))
@@ -122,14 +148,30 @@ internal sealed class ReserveArrivals
             }
             foreach (var refusal in supply.Refusals)
             {
-                if (refusal.Code != "DestinationFull" || refusal.To?.Retainer is not { } retainer) continue;
-                foreach (var key in transfers.Where(t => t.ItemName == refusal.Name).Select(t => (t.ItemId, t.Quality)).Distinct())
-                    At(key).Needs[retainer] = Math.Max(At(key).Needs.GetValueOrDefault(retainer), refusal.SlotsNeeded ?? 1);
+                if (!LineKey(refusal.Line, out var key)) continue;
+                var item = At(key);
+                if (!RoomRefusal(refusal))
+                {
+                    item.Refusals.Add(refusal);
+                    blocked.Add(key);
+                }
+                else if (refusal is { Code: "DestinationFull", To.Retainer: { } retainer })
+                    item.Needs[retainer] = Math.Max(item.Needs.GetValueOrDefault(retainer), refusal.SlotsNeeded ?? 1);
             }
         }
         foreach (var group in transfers.GroupBy(t => (t.ItemId, t.Quality)))
-            if (group.Sum(t => t.Quantity) - shipped.GetValueOrDefault(group.Key) is var left and > 0)
-                At(group.Key).Unplaced += left;
+        {
+            var item = At(group.Key);
+            if (supplyUnknown)
+            {
+                item.Unknown = true;
+                continue;
+            }
+            if (group.Sum(t => t.Quantity) - shipped.GetValueOrDefault(group.Key) is not (var left and > 0)) continue;
+            // Units a line refuses for any reason but room are not unplaced: they wait on that reason.
+            if (blocked.Contains(group.Key)) item.Blocked += left;
+            else item.Unplaced += left;
+        }
 
         foreach (var stow in local)
         {
@@ -154,7 +196,7 @@ internal sealed class ReserveArrivals
             int? needs = items.Values.Select(item => item.Needs.GetValueOrDefault(retainer)).DefaultIfEmpty().Max() is var n and > 0 ? n : null;
             rooms[retainer] = new DalamudRoom(CourierSession.RetainerSlots, location.Inventory.FreeSlots, taken, freed, needs);
         }
-        return new ReserveArrivals(items, rooms);
+        return new ReserveArrivals(items, rooms, supplyUnknown);
     }
 
     /// <summary>Stacks emptied when the shipments leave: each item's remaining units packed into full stacks.</summary>

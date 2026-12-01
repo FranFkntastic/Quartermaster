@@ -906,7 +906,7 @@ internal static class MultiCharacterSupplyCourier
             }
             // One courier line of exact places moving up to `units` from the givers, in order, into one container. Units
             // a giver already holds in that very container are where they belong: they are settled without a move.
-            (TargetPlanItem? Rule, OwnerScope Receiver, int Moved, string Sources) Line(int units, OwnerScope to, ulong? retainer)
+            (TargetPlanItem? Rule, OwnerScope Receiver, int Moved, string Sources) Line(int units, OwnerScope to, ulong? retainer, OwnerScope share)
             {
                 var target = locations.FirstOrDefault(at => at.Retainer == retainer && PlacementHome.SameCharacter(at.Character, to));
                 var receiver = target?.Character ?? to;
@@ -932,6 +932,8 @@ internal static class MultiCharacterSupplyCourier
                 entries.Add(new(receiver with { }, retainer, has + moved, has + moved));
                 var rule = new TargetPlanItem
                 {
+                    // Stable per receiver's share and home, so refusals and the Market tab map lines back to the item.
+                    Id = LineId(plan.Id, item, quality, retainer is null ? LineKind.List : LineKind.Home, share, retainer),
                     StowagePlanId = stowage.Id,
                     ItemId = item,
                     ItemName = name,
@@ -947,7 +949,7 @@ internal static class MultiCharacterSupplyCourier
             {
                 // Listed on arrival: into the bags a batch at a time, each batch listed before the next.
                 var toList = Math.Clamp(group.Where(t => ListingPlanCatalog.SameCharacter(t.Destination, who)).Sum(t => t.ListQuantity), 0, units);
-                if (toList > 0 && Line(toList, who, null) is { Rule: { } listed } list)
+                if (toList > 0 && Line(toList, who, null, who) is { Rule: { } listed } list)
                     marks.Add(new(listed.Id, list.Receiver with { }, list.Moved, listingRetainer));
                 // The reserve share is kept: it goes to the item's homes in rank order, wherever they are.
                 var reserve = units - toList;
@@ -955,7 +957,7 @@ internal static class MultiCharacterSupplyCourier
                 IReadOnlyList<PlacementHome> homes = PlacementCatalog.Find(placements ?? [], plan.Owner, item, quality)?.Homes ?? [];
                 var route = PlacementRouter.RouteOne(new(item, name, isHq, reserve), homes, observed, projected, _ => stackSize);
                 foreach (var allocation in route.Allocations.Where(allocation => allocation.Units > 0))
-                    if (Line(allocation.Units, allocation.Character, allocation.RetainerId) is { Rule: { } homed } home)
+                    if (Line(allocation.Units, allocation.Character, allocation.RetainerId, who) is { Rule: { } homed } home)
                         homeLines[homed.Id] = (home.Sources, home.Receiver, allocation.RetainerId, home.Moved);
                 if (route.Unplaced > 0) stays.Add((who, route, homes));
             }
@@ -972,7 +974,7 @@ internal static class MultiCharacterSupplyCourier
                     _ when unseen is not null => ("HomeUnobserved", unseen),
                     _ => ("HomeFull", homes.FirstOrDefault()),
                 };
-                unplaced.Add(new(Guid.Empty, name, code, keepers.Length == 0 ? null : keepers,
+                unplaced.Add(new(LineId(plan.Id, item, quality, LineKind.Stays, who, null), name, code, keepers.Length == 0 ? null : keepers,
                     home is null ? who.CharacterName : HomeOwner(home, observed),
                     To: home is null ? null : new(home.RetainerId, home.Character.LocalContentId), Units: route.Unplaced));
             }
@@ -1006,6 +1008,54 @@ internal static class MultiCharacterSupplyCourier
     private static string HomeOwner(PlacementHome home, IReadOnlyDictionary<ulong, CachedRetainer> observed) =>
         home.Character.CharacterName is { Length: > 0 } named ? named
             : observed.GetValueOrDefault(home.RetainerId)?.Owner.CharacterName is { Length: > 0 } cached ? cached : "another character";
+
+    /// <summary>What a supply line (or a reserve share left unplanned) carries for its receiver.</summary>
+    internal enum LineKind : byte { List = 1, Home = 2, Stays = 3 }
+
+    /// <summary>
+    /// The courier line id of one line of a listing plan's supply plan: one item variant's list-on-arrival share for a
+    /// receiver, its reserve share for one home retainer, or (on <see cref="CourierPlan.Unplaced"/>) the reserve share no
+    /// home took. Refusals and unplaced entries carry only their line, so the id is stable per plan, item, quality, kind,
+    /// receiver and home, unique within the plan, and <see cref="LineItem"/> reads the item variant back out of it.
+    /// </summary>
+    internal static Guid LineId(Guid planId, uint item, ItemQualityPolicy quality, LineKind kind, OwnerScope receiver, ulong? retainer)
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        planId.TryWriteBytes(bytes);
+        var id = BitConverter.GetBytes(item);
+        for (var index = 0; index < id.Length; index++) bytes[index] ^= id[index];
+        bytes[4] ^= (byte)(1 + (int)quality);
+        bytes[5] ^= (byte)kind;
+        // FNV-1a over the receiver and the home: deterministic across sessions, unlike string.GetHashCode.
+        var hash = 14695981039346656037UL;
+        void Mix(ulong value)
+        {
+            for (var shift = 0; shift < 64; shift += 8)
+                hash = (hash ^ ((value >> shift) & 0xFF)) * 1099511628211UL;
+        }
+        Mix(receiver.LocalContentId ?? 0);
+        if (receiver.LocalContentId is null)
+            foreach (var c in $"{receiver.CharacterName}@{receiver.HomeWorldName}".ToUpperInvariant()) Mix(c);
+        Mix(retainer ?? 0);
+        var mixed = BitConverter.GetBytes(hash);
+        for (var index = 0; index < mixed.Length; index++) bytes[6 + index] ^= mixed[index];
+        return new Guid(bytes);
+    }
+
+    /// <summary>The item variant a <see cref="LineId"/> of <paramref name="planId"/> was made for; null for any other id.</summary>
+    internal static (uint ItemId, ItemQualityPolicy Quality)? LineItem(Guid planId, Guid line)
+    {
+        Span<byte> plan = stackalloc byte[16];
+        Span<byte> bytes = stackalloc byte[16];
+        planId.TryWriteBytes(plan);
+        line.TryWriteBytes(bytes);
+        for (var index = 0; index < 16; index++) bytes[index] ^= plan[index];
+        var quality = bytes[4] - 1;
+        if (line == Guid.Empty || quality < 0 || !Enum.IsDefined(typeof(ItemQualityPolicy), quality)
+            || bytes[5] is < (byte)LineKind.List or > (byte)LineKind.Stays)
+            return null;
+        return (BitConverter.ToUInt32(bytes[..4]), (ItemQualityPolicy)quality);
+    }
 
     private static int Count(CourierLocation at, uint item, ItemQualityPolicy quality) =>
         at.Inventory.Stock.Where(stack => stack.ItemId == item &&
