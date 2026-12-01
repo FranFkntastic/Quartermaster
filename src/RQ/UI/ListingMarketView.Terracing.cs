@@ -314,10 +314,12 @@ internal sealed partial class ListingMarketView
                     return AgentBridgeUiActionResult.Ok($"Floor {Math.Min(v, ListingPlanInput.MaxUnitPrice):N0} staged for {targets:N0} items; Set writes it into the plan.");
                 });
 
+            // A bulk Floor committed this frame (by clicking Set itself) restages the rows; Set reads them afresh.
+            selected = SelectedRows();
             var settable = selected.Count(r => r.Change > 0);
             DalamudUiLayout.SameLineIfFits("Set");
             ImGui.BeginDisabled(settable == 0);
-            if (UiLayout.PrimaryButton("Set##terracing-set")) SetRows(selected);
+            if (UiLayout.PrimaryButton("Set##terracing-set")) SetRows(SelectedRows());
             ImGui.EndDisabled();
             if (settable == 0 && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip(hasSelection ? "The selected items already match their staircase" : "No items selected");
