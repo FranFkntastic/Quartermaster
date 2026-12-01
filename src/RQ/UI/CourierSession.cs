@@ -794,19 +794,71 @@ public sealed class CourierSession
             "CharacterNotKnown" => $"Bags of {source} or {destination} not observed",
             "MeetingBellMissing" => $"No meeting bell for {string.Join(" or ", MissingBells(runtime, named).DefaultIfEmpty(source))}",
             "ItemNotTradeable" => $"{refusal.Name} cannot be traded",
+            "SourceUnknown" when refusal.From != null => $"{Container(runtime, refusal.Source, refusal.From, "the source")} not observed",
             "SourceUnknown" => $"Source container on {source} not observed",
+            "DestinationUnknown" when refusal.To != null => $"{Container(runtime, refusal.Destination, refusal.To, "the destination")} not observed",
             "DestinationUnknown" => $"Destination container on {destination} not observed",
             "ItemMetadataUnknown" => $"No item data for {refusal.Name}",
             "InvalidQuantity" => $"No quantity for {refusal.Name}",
             "UniqueConflict" => $"{refusal.Name} is unique and {destination} or {carrier} already holds one",
-            "DestinationFull" => $"No room for {refusal.Name} on {destination}",
-            "SourceShort" => $"Not enough {refusal.Name} on {source}",
+            "DestinationFull" when refusal is { SlotsNeeded: { } needed, FreeSlots: { } free } =>
+                $"No room for {Units(refusal)}{refusal.Name} in {Container(runtime, refusal.Destination, refusal.To, "the destination")}: needs {Slots(needed)}, {free:N0} free{Claimed(refusal.FreeSlotsObserved, free)}",
+            "DestinationFull" => $"No room for {refusal.Name} in {Container(runtime, refusal.Destination, refusal.To, "the destination")}",
+            "SourceShort" when refusal.Units is { } missing => $"Not enough {refusal.Name} in {Container(runtime, refusal.Source, refusal.From, "the source")}: {missing:N0} short",
+            "SourceShort" => $"Not enough {refusal.Name} in {Container(runtime, refusal.Source, refusal.From, "the source")}",
             "BagSlotLimit" when Same(source, destination) => $"No free bag slot on {source}",
             "BagSlotLimit" => $"No free bag slot on {source}, {destination} or {carrier}",
             "PlanningFailed" => $"Courier plan failed for {refusal.Name}",
             _ => $"{refusal.Name}: {RefusalLabel(refusal.Code)}",
         };
     }
+
+    /// <summary>
+    /// The refusals as one message for a status line: lines refused because the same container is full lead with that
+    /// container, the thing the user frees up; every other refusal reads as its own sentence.
+    /// </summary>
+    internal string RefusalSummary(QuartermasterRuntimeSnapshot runtime, IEnumerable<Refusal> refusals)
+    {
+        var parts = new List<string>();
+        foreach (var group in refusals.GroupBy(refusal => refusal is { Code: "DestinationFull", SlotsNeeded: not null, FreeSlots: not null }
+                     ? (Full: true, Who: refusal.To?.Character is null ? refusal.Destination?.ToUpperInvariant() : null, refusal.To)
+                     : (Full: false, Who: (string?)null, To: (RefusalContainer?)null)))
+        {
+            if (!group.Key.Full || group.Count() == 1)
+            {
+                parts.AddRange(group.Select(refusal => RefusalDetail(runtime, refusal)));
+                continue;
+            }
+            var first = group.First();
+            var items = group.Select(refusal => $"{Units(refusal)}{refusal.Name} (needs {Slots(refusal.SlotsNeeded!.Value)})");
+            // Each line sees the room the lines before it left, so the least of them is what the last one found.
+            var free = group.Min(refusal => refusal.FreeSlots!.Value);
+            parts.Add($"{Container(runtime, first.Destination, first.To, "the destination")} {(first.To is { Retainer: null } ? "are" : "is")} full: {string.Join(", ", items)}; " +
+                $"{Slots(free)} free{Claimed(group.Max(refusal => refusal.FreeSlotsObserved), free)}");
+        }
+        return string.Join("; ", parts.Distinct(StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// A refusal's container in plain words: "Name's bags" or "Name's retainer Retainer"; the character alone when the
+    /// refusal predates container context.
+    /// </summary>
+    private static string Container(QuartermasterRuntimeSnapshot runtime, string? character, RefusalContainer? container, string fallback)
+    {
+        var who = character ?? "the character";
+        return container switch
+        {
+            null => character ?? fallback,
+            { Retainer: null } => $"{who}'s bags",
+            { Retainer: { } id } when runtime.Retainers.GetValueOrDefault(id)?.RetainerName is { Length: > 0 } name => $"{who}'s retainer {name}",
+            { Retainer: { } id } => $"{who}'s retainer {id}",
+        };
+    }
+
+    private static string Units(Refusal refusal) => refusal.Units is { } units ? $"{units:N0} " : "";
+    private static string Slots(int slots) => slots == 1 ? "1 slot" : $"{slots:N0} slots";
+    private static string Claimed(int? observed, int free) =>
+        observed is { } seen && seen > free ? $" ({seen:N0} before earlier moves in this plan claimed them)" : "";
 
     /// <summary>The named characters that have no meeting bell on their home world.</summary>
     internal IEnumerable<string> MissingBells(QuartermasterRuntimeSnapshot runtime, IEnumerable<string> names) =>
