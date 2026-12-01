@@ -1437,7 +1437,7 @@ internal sealed class ListingWorkspace
     }
 
     // Commits on Enter or deactivation after an edit; an untouched field commits nothing.
-    private static string? BulkField(string id, ref string? buffer, (string Text, bool Mixed) common, float width)
+    internal static string? BulkField(string id, ref string? buffer, (string Text, bool Mixed) common, float width)
     {
         var text = buffer ?? common.Text;
         ImGui.SetNextItemWidth(width);
