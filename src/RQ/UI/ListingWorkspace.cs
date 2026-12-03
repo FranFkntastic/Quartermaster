@@ -88,16 +88,12 @@ internal sealed class ListingWorkspace
         get => market;
         set { market = value; if (value is not null) value.Registry = registry; }
     }
-    private readonly TerraceEditor planTerraceEditor = new("plan", planLevel: true);
-    // The Terracing panel's content height last frame (it fits its content up to a cap), and the plan card's derived facts.
-    private float terracePanelContent;
-    private PlanTerraceFacts? planTerraceFacts;
-    private sealed record PlanTerraceFacts(ListingPlanDraft Draft, int Version, IReadOnlyList<(string Name, int Floor, int Slots)> Samples,
-        bool LayoutApplies);
-    private bool TerracingOpen
+    // The Pricing panel's content height last frame (it fits its content up to a cap).
+    private float pricingPanelContent;
+    private bool PricingOpen
     {
-        get => Market?.TerracingOpen ?? false;
-        set { if (Market is { } view) view.TerracingOpen = value; }
+        get => Market?.PricingOpen ?? false;
+        set { if (Market is { } view) view.PricingOpen = value; }
     }
     private readonly CourierSession? courier;
     private (long Planning, int Draft) projectionKey = (-1, -1);
@@ -287,10 +283,10 @@ internal sealed class ListingWorkspace
         DrawNavigationStatus();
         Market?.Update(runtime, all);
 
-        // The Terracing dock spans the window under both panes; the panes keep the rest.
+        // The Pricing dock spans the window under both panes; the panes keep the rest.
         var avail = ImGui.GetContentRegionAvail();
         var spacing = ImGui.GetStyle().ItemSpacing.Y;
-        var dock = TerracingOpen ? TerracePanelHeight(avail.Y) : 0;
+        var dock = PricingOpen ? PricingPanelHeight(avail.Y) : 0;
         var height = Math.Max(1, avail.Y - (dock > 0 ? dock + spacing : 0));
         var maxRunWidth = Math.Max(RunPaneMinWidth, avail.X - RetainerListMinWidth - SplitterWidth);
         var runWidth = Math.Clamp(runPaneWidth ?? avail.X * RunPaneDefaultFraction, RunPaneMinWidth, maxRunWidth);
@@ -330,14 +326,14 @@ internal sealed class ListingWorkspace
         ImGui.EndChild();
         if (dock <= 0) return;
 
-        timings.Section("terracing panel");
+        timings.Section("pricing panel");
         var top = ImGui.GetCursorScreenPos();
         ImGui.GetWindowDrawList().AddLine(new Vector2(top.X, top.Y - (spacing / 2)), new Vector2(top.X + avail.X, top.Y - (spacing / 2)),
             ImGui.GetColorU32(ImGuiCol.Separator));
-        if (ImGui.BeginChild("RQMarketTerracing", new Vector2(0, dock), false))
+        if (ImGui.BeginChild("RQMarketPricing", new Vector2(0, dock), false))
         {
-            DrawTerracingPanel(session.Draft!);
-            terracePanelContent = ImGui.GetCursorPosY() - spacing;
+            DrawPricingPanel();
+            pricingPanelContent = ImGui.GetCursorPosY() - spacing;
         }
         ImGui.EndChild();
     }
@@ -368,14 +364,14 @@ internal sealed class ListingWorkspace
     }
 
     /// <summary>
-    /// The Terracing dock's height under both panes: its content's (as last drawn), never squeezing the panes below their
+    /// The Pricing dock's height under both panes: its content's (as last drawn), never squeezing the panes below their
     /// control row, table header and about eight rows; scrolls beyond that.
     /// </summary>
-    private float TerracePanelHeight(float available)
+    private float PricingPanelHeight(float available)
     {
         var spacing = ImGui.GetStyle().ItemSpacing.Y;
         var cap = Math.Max(available - (ImGui.GetFrameHeightWithSpacing() * 10) - spacing, ImGui.GetFrameHeightWithSpacing() * 3);
-        var wanted = terracePanelContent > 0 ? terracePanelContent : cap;
+        var wanted = pricingPanelContent > 0 ? pricingPanelContent : cap;
         return Math.Max(1, MathF.Floor(Math.Min(wanted, cap)));
     }
 
@@ -499,12 +495,8 @@ internal sealed class ListingWorkspace
         const string menuLabel = "…##RQListingPlanMenu";
         var spacing = ImGui.GetStyle().ItemSpacing.X;
         var strip = ScopeCandidates(runtime).Any(c => !ListingPlanCatalog.SameCharacter(c, draft.Owner));
-        var samples = PlanFacts(draft).Samples;
-        var terracing = "Terracing: " + (samples.Count > 0
-            ? TerraceEditor.Summary(draft.DefaultTerrace, samples[0].Floor, samples[0].Slots)
-            : TerraceEditor.Summary(draft.DefaultTerrace, 0, 0));
         var avail = ImGui.GetContentRegionAvail().X - DalamudUiLayout.ButtonWidth(menuLabel) - spacing
-            - TerraceEditor.TerracePillWidth(terracing) - spacing;
+            - MarketCards.DockPillWidth(PricingLabel) - spacing;
         var width = strip ? Math.Clamp(avail * .3f, 120f, 240f) : Math.Max(120f, avail);
         if (renamingPlanId == draft.PlanId)
             DrawPlanRename(runtime, width);
@@ -514,145 +506,48 @@ internal sealed class ListingWorkspace
         DrawPlanMenu(runtime, draft, menuLabel);
         if (strip) DrawCharacterStrip(runtime, draft);
         else characterFilter = null;
-        DrawPlanTerracing(draft, terracing, samples);
+        DrawPricingPill();
     }
 
-    /// <summary>The plan card's derived facts, recomputed only when the draft changes.</summary>
-    private PlanTerraceFacts PlanFacts(ListingPlanDraft draft)
+    private const string PricingLabel = "Pricing";
+
+    /// <summary>The right-aligned Pricing pill, toggling the docked Pricing panel under the retainer and run panes.</summary>
+    private void DrawPricingPill()
     {
-        if (planTerraceFacts is { } known && ReferenceEquals(known.Draft, draft) && known.Version == session.Version) return known;
-        return planTerraceFacts = new PlanTerraceFacts(draft, session.Version, TerraceSamples(draft), LayoutApplies(draft));
+        DalamudUiLayout.SameLineRight(MarketCards.DockPillWidth(PricingLabel));
+        var open = PricingOpen;
+        if (MarketCards.DockPill("##RQPlanPricingPill", PricingLabel, open)) PricingOpen = !open;
+        registry.RegisterLastItem("quartermaster.listings.plan.pricing", "Show or hide the Pricing panel under the retainer and run panes",
+            AgentBridgeUiControlKind.Reveal, Market is not null, open, open ? "Open" : "Closed", () => PricingOpen = !PricingOpen);
     }
+
+    // The Board card's natural height last frame: beside the item table the row stretches to it.
+    private float boardCardHeight;
 
     /// <summary>
-    /// The items the plan default's preview shows: the two highest-Floor planned items with the largest per-character
-    /// Surface each. Empty while the plan prices nothing.
+    /// The docked Pricing panel: the item table and the focused item's Board card side by side at a shared height, tall
+    /// enough for the Board's ladder. Narrower, the Board card drops below the table.
     /// </summary>
-    private static IReadOnlyList<(string Name, int Floor, int Slots)> TerraceSamples(ListingPlanDraft draft)
-    {
-        var items = draft.Assignments.Where(a => a.Enabled && a.ListingCount > 0 && a.UnitPrice > 0)
-            .GroupBy(a => (a.ItemId, a.Quality))
-            .Select(g => (Name: g.First().ItemName, Floor: g.Min(a => a.UnitPrice),
-                Slots: g.GroupBy(a => a.EffectiveOwner(draft.Owner).LocalContentId ?? 0).Max(c => c.Sum(a => a.ListingCount))))
-            .OrderByDescending(item => item.Floor).Take(2).ToArray();
-        return items;
-    }
-
-    /// <summary>Whether any character of the plan lists one item on two or more retainers (Layout applies).</summary>
-    private static bool LayoutApplies(ListingPlanDraft draft) =>
-        draft.Assignments.Where(a => a.Enabled && a.ListingCount > 0)
-            .GroupBy(a => (a.ItemId, a.Quality, a.EffectiveOwner(draft.Owner).LocalContentId ?? 0))
-            .Any(g => g.Select(a => a.RetainerId).Distinct().Skip(1).Any());
-
-    /// <summary>
-    /// The right-aligned Terracing pill: the plan default's summary, toggling the docked Terracing panel under the
-    /// retainer and run panes.
-    /// </summary>
-    private void DrawPlanTerracing(ListingPlanDraft draft, string label, IReadOnlyList<(string Name, int Floor, int Slots)> samples)
-    {
-        DalamudUiLayout.SameLineRight(TerraceEditor.TerracePillWidth(label));
-        var open = TerracingOpen;
-        var terraced = samples.Count > 0
-            ? !PriceTerracePlanner.Resolve(samples[0].Floor, draft.DefaultTerrace, samples[0].Slots).IsFlat
-            : draft.DefaultTerrace is { IsFlat: false };
-        if (TerraceEditor.TerracePill("##RQPlanTerracingPill", label, open, terraced)) TerracingOpen = !open;
-        registry.RegisterLastItem("quartermaster.listings.plan.terracing", "Show or hide the Terracing panel under the retainer and run panes",
-            AgentBridgeUiControlKind.Reveal, Market is not null, open, label, () => TerracingOpen = !TerracingOpen);
-    }
-
-    // The cards' natural heights last frame: cards sharing a row stretch to the tallest.
-    private float planCardHeight, boardCardHeight;
-
-    /// <summary>The Plan Default card's width: wide enough for its Multi-retainer layout row, and at least 300 px.</summary>
-    private static float PlanCardWidth()
-    {
-        var s = ImGuiHelpers.GlobalScale;
-        var layout = ImGui.CalcTextSize("Multi-retainer layout").X + (8 * s) + TerraceEditor.SegmentWidth(["Sequential", "Mirrored"]);
-        return Math.Max(300 * s, layout + (2 * TerraceEditor.CardPadding.X));
-    }
-
-    /// <summary>
-    /// The docked Terracing panel: the Plan Default card, the item table and the focused item's Board card side by side at
-    /// a shared height. Narrower, the Board card drops below the other two; narrower still, all three stack.
-    /// </summary>
-    private void DrawTerracingPanel(ListingPlanDraft draft)
+    private void DrawPricingPanel()
     {
         if (Market is not { } market) return;
         var width = ImGui.GetContentRegionAvail().X;
         var gap = .75f * ImGui.GetFontSize();
-        var planWidth = PlanCardWidth();
-        var boardWidth = ListingMarketView.BoardCardWidth;
-        var tableMin = market.ItemZoneMinWidth();
+        var boardWidth = ListingMarketView.BoardCardWidth(width);
         var tableHeight = market.ItemZoneNaturalHeight();
-        var pad = TerraceEditor.CardPadding.Y;
-        if (planWidth + gap + tableMin + gap + boardWidth <= width)
+        if (market.ItemZoneMinWidth() + gap + boardWidth <= width)
         {
-            // The Board card fills the row the other two set, and only a Custom item's editor can make the row taller.
-            var shared = Math.Max(tableHeight, planCardHeight);
+            var shared = Math.Max(tableHeight, ListingMarketView.BoardCardNaturalHeight());
             var height = Math.Max(shared, boardCardHeight);
-            var ladderBottom = ImGui.GetCursorScreenPos().Y + shared - pad;
-            var pin = ImGui.GetCursorScreenPos().Y + height - pad;
-            TerraceEditor.Card("plan", planWidth, inner => DrawPlanDefaultCard(draft, inner, pin), height);
+            var ladderBottom = ImGui.GetCursorScreenPos().Y + shared - MarketCards.CardPadding.Y;
+            market.DrawItemZone(width - boardWidth - gap, height);
             ImGui.SameLine(0, gap);
-            market.DrawItemZone(width - planWidth - boardWidth - (2 * gap), height);
-            ImGui.SameLine(0, gap);
-            boardCardHeight = TerraceEditor.Card("board", boardWidth, inner => market.DrawBoardCardBody(inner, ladderBottom), height);
+            boardCardHeight = MarketCards.Card("board", boardWidth, inner => market.DrawBoardCardBody(inner, ladderBottom), height);
             return;
         }
-        if (planWidth + gap + tableMin <= width)
-        {
-            var height = Math.Max(tableHeight, planCardHeight);
-            var pin = ImGui.GetCursorScreenPos().Y + height - pad;
-            TerraceEditor.Card("plan", planWidth, inner => DrawPlanDefaultCard(draft, inner, pin), height);
-            ImGui.SameLine(0, gap);
-            market.DrawItemZone(width - planWidth - gap, height);
-        }
-        else
-        {
-            TerraceEditor.Card("plan", width, inner => DrawPlanDefaultCard(draft, inner));
-            market.DrawItemZone(width, tableHeight);
-        }
-        TerraceEditor.Card("board", width, inner => market.DrawBoardCardBody(inner));
+        market.DrawItemZone(width, tableHeight);
+        MarketCards.Card("board", width, inner => market.DrawBoardCardBody(inner));
         boardCardHeight = 0;
-    }
-
-    /// <summary>
-    /// The plan default's card: the plan-wide Terraces / Rise / Ceiling (+% only) and Shape, then Rounding and Layout, with
-    /// Set flat pinned to <paramref name="pinBottom"/>. Editing the default alone never touches a price; an item's Set
-    /// writes them.
-    /// </summary>
-    private void DrawPlanDefaultCard(ListingPlanDraft draft, float width, float pinBottom = 0)
-    {
-        var s = ImGuiHelpers.GlobalScale;
-        var spacing = ImGui.GetStyle().ItemSpacing.Y;
-        var bodyTop = ImGui.GetCursorScreenPos().Y;
-        var facts = PlanFacts(draft);
-        var samples = facts.Samples;
-        TerraceEditor.CardHeader("Plan Default", draft.Name, width);
-        ImGui.Dummy(new Vector2(0, 2 * s));
-        // With nothing priced yet the fields still relate to each other (percent of any Floor, no Surface limit),
-        // but there are no slots to count under the curve.
-        var anchor = samples.Count > 0 ? samples[0] : (Name: string.Empty, Floor: 1_000_000, Slots: PriceTerraceSpec.MaxTerraces);
-        planTerraceEditor.Sync(draft.PlanId, draft.DefaultTerrace, spec => session.SetDefaultTerrace(spec), anchor.Floor, anchor.Slots);
-        planTerraceEditor.DrawFields(registry, width);
-        var n = planTerraceEditor.Resolution.Terraces;
-        planTerraceEditor.DrawShape(n, samples.Count > 0 ? anchor.Slots : 0, width, registry);
-        // The anchor sample alone can resolve flat (one slot) while the default still terraces other items.
-        if (session.Draft?.DefaultTerrace is { IsFlat: false }) planTerraceEditor.DrawRoundingAndLayout(facts.LayoutApplies, width, registry);
-        var contentBottom = ImGui.GetCursorScreenPos().Y;
-        var natural = contentBottom - spacing;
-        if (session.Draft?.DefaultTerrace is { IsFlat: false })
-        {
-            var footer = (7 * s) + spacing + ImGui.GetTextLineHeight();
-            var footerTop = Math.Max(contentBottom, pinBottom - footer);
-            natural = contentBottom + footer;
-            ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, footerTop));
-            ListingMarketView.Divider(width);
-            if (ImGui.SmallButton("Set flat")) session.SetDefaultTerrace(null);
-            registry.RegisterLastButton("quartermaster.listings.plan.terracing.flat", "Make the plan default Flat", true,
-                () => session.SetDefaultTerrace(null), "Set flat");
-        }
-        planCardHeight = natural - bodyTop + (2 * TerraceEditor.CardPadding.Y);
     }
 
     /// <summary>The characters whose retainers the table shows: the logged-in one first, then the rest of the plan's scope.</summary>
@@ -1460,10 +1355,6 @@ internal sealed class ListingWorkspace
         // Across characters one item keeps one price (unified pricing): another character's slot starts at the plan's.
         if (price == 0 && session.Draft is { } draft && (retainer.Character is not null || hubCharacter is not null || HasOtherCharacter(draft)))
             price = draft.Assignments.FirstOrDefault(a => a.ItemId == choice.ItemId && a.Quality == choice.Quality && a.UnitPrice > 0)?.UnitPrice ?? 0;
-        // A terraced item's new slot starts at its Floor; the staircase is rewritten only by the next Set or Apply.
-        if (session.Draft is { } terracedDraft && session.EffectiveTerrace(choice.ItemId, choice.Quality) is { IsFlat: false } &&
-            ListingPlanCatalog.ItemFloor(terracedDraft.Assignments, choice.ItemId, choice.Quality) is > 0 and var floor)
-            price = floor;
         Rewrite(retainer, picked, s => s.Assignment is { } a && a.ItemId == choice.ItemId && a.Quality == choice.Quality
             ? (false, null)
             : (true, new ListingSlotPlan(choice.ItemId, choice.ItemName, choice.Quality,

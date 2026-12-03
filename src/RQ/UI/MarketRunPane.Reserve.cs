@@ -259,11 +259,7 @@ internal sealed partial class MarketRunPane
             });
         var shown = DalamudUiLayout.ElideText(label, ImGui.GetContentRegionAvail().X);
         ImGui.TextUnformatted(shown);
-        if (targetHovered && (shown != label || PriceSpan(draft, item) is not null))
-        {
-            var span = PriceSpan(draft, item);
-            ImGui.SetTooltip(shown != label && span is not null ? $"{label}\n{span}" : span ?? label);
-        }
+        if (targetHovered && shown != label) ImGui.SetTooltip(label);
 
         if (showListed) { ImGui.TableNextColumn(); DrawListed(item, listedBar); }
         ImGui.TableNextColumn();
