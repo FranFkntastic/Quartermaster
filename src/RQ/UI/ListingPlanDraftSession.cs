@@ -69,16 +69,8 @@ internal sealed class ListingPlanDraftSession(
         var local = Draft.Assignments.Select(ListingPlanCatalog.Copy).ToArray();
         var localReserves = Draft.Reserves.Select(ListingPlanCatalog.Copy).ToArray();
         var localSources = Draft.ScopeCharacters.Select(source => source with { }).ToArray();
-        var localDefault = PriceTerraceSpec.CopyOf(Draft.DefaultTerrace);
-        var localTerraces = ListingPlanCatalog.CopyItemTerraces(Draft.ItemTerraces);
         Draft = ListingPlanCatalog.Draft(document, owner, plan.Id, browser);
         Draft.Assignments.AddRange(local);
-        if (localDefault is not null) Draft.DefaultTerrace = localDefault;
-        foreach (var terrace in localTerraces)
-        {
-            Draft.ItemTerraces.RemoveAll(t => t.ItemId == terrace.ItemId && t.Quality == terrace.Quality);
-            Draft.ItemTerraces.Add(terrace);
-        }
         Draft.Reserves.AddRange(localReserves);
         foreach (var source in localSources)
             if (!Draft.ScopeCharacters.Any(known => ListingPlanCatalog.SameCharacter(known, source)))
@@ -113,21 +105,8 @@ internal sealed class ListingPlanDraftSession(
             .ToHashSet();
         // The plan's scope is one plan-level value: a change to it is one pending change, keyed by the plan.
         if (!SameSources(Draft.ScopeCharacters, Draft.BaselineScopeCharacters)) changed.Add(Draft.PlanId);
-        // Terracing is authoring policy: the default is one pending change, each item's override another.
-        if (!PriceTerraceSpec.Same(Draft.DefaultTerrace, Draft.BaselineDefaultTerrace)) changed.Add(DefaultTerraceKey);
-        foreach (var key in Draft.ItemTerraces.Concat(Draft.BaselineItemTerraces).Select(t => (t.ItemId, t.Quality)).Distinct())
-        {
-            var now = ListingPlanCatalog.FindTerrace(Draft.ItemTerraces, key.ItemId, key.Quality);
-            var before = ListingPlanCatalog.FindTerrace(Draft.BaselineItemTerraces, key.ItemId, key.Quality);
-            if (now is null || before is null ? now is not null || before is not null : !ListingItemTerraceOverride.Same(now, before))
-                changed.Add(ItemTerraceKey(key.ItemId, key.Quality));
-        }
         return changed;
     }
-
-    private static readonly Guid DefaultTerraceKey = new("7e77ace0-0000-4000-8000-00000000d0f1");
-    private static Guid ItemTerraceKey(uint itemId, ItemQualityPolicy quality) =>
-        new((int)itemId, (short)quality, 0x7e77, 0x7e, 0x77, 0x61, 0x63, 0x65, 0, 0, 1);
 
     private static bool SameSources(IReadOnlyList<OwnerScope> left, IReadOnlyList<OwnerScope> right) =>
         left.Count == right.Count && left.Zip(right).All(pair => pair.First == pair.Second);
@@ -331,150 +310,17 @@ internal sealed class ListingPlanDraftSession(
 
     /// <summary>
     /// Sets one item's unit price on every assignment of it at that quality across every character of the plan, so the
-    /// characters never drift apart on one board. A slot's own price edit still changes only that slot.
+    /// characters never drift apart on one board: one item, one price. A slot's own price edit still changes only that
+    /// slot. Returns the number of enabled planned slots whose price changed.
     /// </summary>
-    public void SetItemUnitPrice(uint itemId, ItemQualityPolicy quality, int unitPrice)
+    public int SetItemPrice(uint itemId, ItemQualityPolicy quality, int unitPrice)
     {
-        if (Draft is null || unitPrice <= 0) return;
-        if (ListingPlanCatalog.SetItemPrice(Draft, itemId, quality, Math.Min(unitPrice, ListingPlanInput.MaxUnitPrice)) > 0) Changed();
-    }
-
-    /// <summary>The item's terracing override in the draft, or null when it inherits the plan default.</summary>
-    public ListingItemTerraceOverride? ItemTerrace(uint itemId, ItemQualityPolicy quality) =>
-        Draft is null ? null : ListingPlanCatalog.FindTerrace(Draft.ItemTerraces, itemId, quality);
-
-    /// <summary>The spec the item terraces by in the draft (custom, else the plan default unless forced Flat); null is Flat.</summary>
-    public PriceTerraceSpec? EffectiveTerrace(uint itemId, ItemQualityPolicy quality) =>
-        Draft is null ? null : ListingPlanCatalog.EffectiveTerrace(Draft.DefaultTerrace, Draft.ItemTerraces, itemId, quality);
-
-    /// <summary>The item's Surface per character in the draft, lead character first.</summary>
-    public IReadOnlyList<(OwnerScope Character, TerraceCharacterSurface Surface)> TerraceSurfaces(uint itemId, ItemQualityPolicy quality) =>
-        Draft is null ? [] : ListingPlanCatalog.TerraceSurfaces(Draft.Assignments, Draft.Owner, itemId, quality);
-
-    /// <summary>
-    /// Whether the item's planned prices differ from what its effective spec materializes at its current Floor (a manual
-    /// per-slot edit since the last Set). Compares each retainer's enabled slot prices as a multiset.
-    /// </summary>
-    public bool TerraceDiverges(uint itemId, ItemQualityPolicy quality)
-    {
-        if (Draft is null || ListingPlanCatalog.ItemFloor(Draft.Assignments, itemId, quality) is not (> 0 and var floor)) return false;
-        var surfaces = TerraceSurfaces(itemId, quality);
-        var prices = PriceTerracePlanner.Materialize(floor, EffectiveTerrace(itemId, quality), surfaces.Select(s => s.Surface).ToArray());
-        for (var c = 0; c < surfaces.Count; c++)
-            for (var r = 0; r < surfaces[c].Surface.Retainers.Count; r++)
-            {
-                var retainerId = surfaces[c].Surface.Retainers[r].RetainerId;
-                var planned = ItemSlots(retainerId, itemId, quality).Select(slot => slot.Assignment.UnitPrice).Order();
-                if (!planned.SequenceEqual(prices[c][r].Order())) return true;
-            }
-        return false;
-    }
-
-    /// <summary>The enabled planned slots of one item on one retainer, in draft order.</summary>
-    private IEnumerable<(ListingPlanAssignment Assignment, int Ordinal)> ItemSlots(ulong retainerId, uint itemId, ItemQualityPolicy quality) =>
-        Draft!.Assignments.Where(a => a.RetainerId == retainerId && a.ItemId == itemId && a.Quality == quality && a.Enabled)
-            .SelectMany(a => Enumerable.Range(0, Math.Max(0, a.ListingCount)).Select(n => (a, n)));
-
-    /// <summary>
-    /// Sets the item's Floor and writes the prices of its effective spec into every enabled planned slot of it, on every
-    /// character of the plan: concrete <see cref="ListingPlanAssignment.UnitPrice"/>s, the only thing a market run reads.
-    /// A Flat item behaves exactly as <see cref="SetItemUnitPrice"/>. Returns the number of slots whose price changed.
-    /// </summary>
-    public int SetItemFloorWithTerrace(uint itemId, ItemQualityPolicy quality, int floor) =>
-        Draft is null || floor <= 0 ? 0 : Materialize(itemId, quality, Math.Min(floor, ListingPlanInput.MaxUnitPrice), EffectiveTerrace(itemId, quality));
-
-    private int Materialize(uint itemId, ItemQualityPolicy quality, int floor, PriceTerraceSpec? spec)
-    {
-        if (Draft is null) return 0;
-        var before = Draft.Assignments.Where(a => a.ItemId == itemId && a.Quality == quality).Sum(a => a.UnitPrice == floor ? 0 : a.ListingCount);
-        if (spec is null || spec.IsFlat)
-        {
-            // Flat is today's one-price-per-item behaviour, unchanged.
-            ListingPlanCatalog.SetItemPrice(Draft, itemId, quality, floor);
-            Changed();
-            return before;
-        }
-        var surfaces = TerraceSurfaces(itemId, quality);
-        var prices = PriceTerracePlanner.Materialize(floor, spec, surfaces.Select(s => s.Surface).ToArray());
-        var changed = 0;
-        for (var c = 0; c < surfaces.Count; c++)
-        {
-            var (character, surface) = surfaces[c];
-            for (var r = 0; r < surface.Retainers.Count; r++)
-            {
-                var retainerId = surface.Retainers[r].RetainerId;
-                var slots = ItemSlots(retainerId, itemId, quality).ToArray();
-                var target = prices[c][r];
-                // Lowest planned slots take the lowest prices, so a slot already at its terrace keeps its assignment.
-                var ordered = slots.OrderBy(s => s.Assignment.UnitPrice).ToArray();
-                var rewrites = new List<(ListingSlotKey Key, ListingSlotPlan? Plan)>(ordered.Length);
-                var differs = 0;
-                for (var i = 0; i < ordered.Length; i++)
-                {
-                    var (assignment, ordinal) = ordered[i];
-                    var price = target[Math.Min(i, target.Length - 1)];
-                    if (assignment.UnitPrice != price) differs++;
-                    rewrites.Add((ListingSlotKey.Planned(assignment.Id, ordinal), ListingSlotPlan.Of(assignment) with { Price = price }));
-                }
-                if (differs == 0) continue;
-                changed += differs;
-                var name = slots[0].Assignment.RetainerName;
-                RewriteSlots(retainerId, name, rewrites, character);
-            }
-        }
-        // Excluded slots of the item carry the Floor, as a Flat Set always did, so including one later starts at the Floor.
-        foreach (var excluded in Draft.Assignments.Where(a => a.ItemId == itemId && a.Quality == quality && !a.Enabled && a.UnitPrice != floor))
-            excluded.UnitPrice = floor;
-        Changed();
-        return changed;
-    }
-
-    /// <summary>Replaces the plan's default terracing (null is Flat). Existing prices are untouched until applied.</summary>
-    public void SetDefaultTerrace(PriceTerraceSpec? spec)
-    {
-        if (Draft is null) return;
-        var next = spec?.Copy();
-        // The plan default has no Floor to anchor a gil Ceiling: it is always +% above each item's Floor.
-        if (next is not null) next.CeilingUnit = TerraceValueUnit.Percent;
-        if (PriceTerraceSpec.Same(next, Draft.DefaultTerrace)) return;
-        Draft.DefaultTerrace = next;
-        Changed();
-    }
-
-    /// <summary>
-    /// Sets the item's terracing choice: a custom spec, Flat (<paramref name="forceFlat"/>), or inherit the plan default
-    /// (both null/false). Existing prices are untouched until the next Set.
-    /// </summary>
-    public void SetItemTerraceOverride(uint itemId, ItemQualityPolicy quality, PriceTerraceSpec? spec, bool forceFlat = false)
-    {
-        if (Draft is null) return;
-        var current = ItemTerrace(itemId, quality);
-        ListingItemTerraceOverride? next = forceFlat ? new() { ItemId = itemId, Quality = quality, ForceFlat = true }
-            : spec is not null ? new() { ItemId = itemId, Quality = quality, Spec = spec.Copy() } : null;
-        if (current is null ? next is null : next is not null && ListingItemTerraceOverride.Same(current, next)) return;
-        var index = current is null ? -1 : Draft.ItemTerraces.IndexOf(current);
-        if (index >= 0) Draft.ItemTerraces.RemoveAt(index);
-        if (next is not null) Draft.ItemTerraces.Insert(index >= 0 ? index : Draft.ItemTerraces.Count, next);
-        Changed();
-    }
-
-    /// <summary>The planned items (enabled, priced) that inherit the plan default.</summary>
-    public IReadOnlyList<(uint ItemId, ItemQualityPolicy Quality)> InheritingItems() => Draft is null ? [] :
-        Draft.Assignments.Where(a => a.Enabled && a.ListingCount > 0 && a.UnitPrice > 0).Select(a => (a.ItemId, a.Quality)).Distinct()
-            .Where(key => ItemTerrace(key.ItemId, key.Quality) is null).ToArray();
-
-    /// <summary>
-    /// Re-terraces every item that inherits the plan default, each at its own current Floor (its lowest planned price).
-    /// Returns the number of slots whose price changed.
-    /// </summary>
-    public int ApplyDefaultTerraceToInheriting()
-    {
-        if (Draft is null) return 0;
-        var changed = 0;
-        foreach (var (itemId, quality) in InheritingItems())
-            if (ListingPlanCatalog.ItemFloor(Draft.Assignments, itemId, quality) is > 0 and var floor)
-                changed += Materialize(itemId, quality, floor, Draft.DefaultTerrace);
-        return changed;
+        if (Draft is null || unitPrice <= 0) return 0;
+        var price = Math.Min(unitPrice, ListingPlanInput.MaxUnitPrice);
+        var slots = Draft.Assignments.Where(a => a.ItemId == itemId && a.Quality == quality && a.Enabled && a.UnitPrice != price)
+            .Sum(a => Math.Max(0, a.ListingCount));
+        if (ListingPlanCatalog.SetItemPrice(Draft, itemId, quality, price) > 0) Changed();
+        return slots;
     }
 
     /// <summary>Replaces the characters added to the plan's scope (in preference order); the owner is always in scope, never added.</summary>
@@ -675,8 +521,6 @@ internal sealed class ListingPlanDraftSession(
             Assignments = draft.Assignments, BaselineAssignments = [],
             Reserves = draft.Reserves, BaselineReserves = [],
             ScopeCharacters = draft.ScopeCharacters, BaselineScopeCharacters = [],
-            DefaultTerrace = draft.DefaultTerrace, BaselineDefaultTerrace = null,
-            ItemTerraces = draft.ItemTerraces, BaselineItemTerraces = [],
         };
         Changed();
         return null;
@@ -741,15 +585,9 @@ internal sealed class ListingPlanDraftSession(
         // Supply sources rebase as one value: the canonical list becomes the baseline and an unsaved edit of them stays
         // pending on top of it, never silently dropped.
         var planId = Draft!.PlanId;
-        var (canonicalSources, canonicalDefault, canonicalTerraces) = state.Read(document =>
-            ListingPlanCatalog.FindPlan(document, owner, planId) is { } plan
-                ? (plan.ScopeCharacters.Select(source => source with { }).ToList(), PriceTerraceSpec.CopyOf(plan.DefaultTerrace),
-                    ListingPlanCatalog.CopyItemTerraces(plan.ItemTerraces))
-                : ([], null, []));
+        var canonicalSources = state.Read(document => ListingPlanCatalog.FindPlan(document, owner, planId)?.ScopeCharacters
+            .Select(source => source with { }).ToList()) ?? [];
         var sources = SameSources(Draft.ScopeCharacters, Draft.BaselineScopeCharacters) ? canonicalSources : Draft.ScopeCharacters;
-        // Terracing rebases like the plan's scope: an unsaved edit stays pending on top of the canonical value.
-        var defaultTerrace = PriceTerraceSpec.Same(Draft.DefaultTerrace, Draft.BaselineDefaultTerrace) ? canonicalDefault : Draft.DefaultTerrace;
-        var itemTerraces = ListingItemTerraceOverride.Same(Draft.ItemTerraces, Draft.BaselineItemTerraces) ? canonicalTerraces : Draft.ItemTerraces;
         Draft = new ListingPlanDraft
         {
             PlanId = Draft!.PlanId, Owner = Draft.Owner, IsNew = Draft.IsNew, Name = Draft.Name,
@@ -760,10 +598,6 @@ internal sealed class ListingPlanDraftSession(
             BaselineReserves = baselineReserves.Select(ListingPlanCatalog.Copy).ToList(),
             ScopeCharacters = sources.Select(source => source with { }).ToList(),
             BaselineScopeCharacters = canonicalSources.Select(source => source with { }).ToList(),
-            DefaultTerrace = PriceTerraceSpec.CopyOf(defaultTerrace),
-            BaselineDefaultTerrace = PriceTerraceSpec.CopyOf(canonicalDefault),
-            ItemTerraces = ListingPlanCatalog.CopyItemTerraces(itemTerraces),
-            BaselineItemTerraces = ListingPlanCatalog.CopyItemTerraces(canonicalTerraces),
             SourceRevision = revision,
         };
         Changed();

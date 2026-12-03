@@ -273,21 +273,11 @@ public sealed class ListingPlan : IJsonOnDeserialized
     [JsonPropertyName("supplySources")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public List<OwnerScope> ScopeCharacters { get; set; } = [];
-    /// <summary>
-    /// The plan's default price terracing, inherited by every item without an override. Authoring policy only: prices
-    /// are materialized into <see cref="Assignments"/> when the user sets a Floor or applies it. Null is Flat.
-    /// </summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public PriceTerraceSpec? DefaultTerrace { get; set; }
-    /// <summary>Per-item terracing overrides (custom spec or forced Flat); items absent here inherit <see cref="DefaultTerrace"/>.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public List<ListingItemTerraceOverride> ItemTerraces { get; set; } = [];
     public DateTime UpdatedAtUtc { get; set; }
 
     /// <summary>Rules written before ranked cross-character homes are read once into <see cref="ListingReserveRule.Homes"/>.</summary>
     void IJsonOnDeserialized.OnDeserialized()
     {
-        ItemTerraces ??= [];
         MigrateLegacyHomes();
     }
 
@@ -460,79 +450,6 @@ public sealed class ListingPlanAssignment
 
     /// <summary>The character this assignment lists on: <see cref="Character"/> when it is identified, else the plan owner.</summary>
     public OwnerScope EffectiveOwner(OwnerScope planOwner) => Character is { HasStableIdentity: true } character ? character : planOwner;
-}
-
-public enum TerraceValueUnit { Gil = 0, Percent = 1 }
-
-public enum TerraceLayout { Sequential = 0, Mirrored = 1 }
-
-/// <summary>
-/// How one item's (or a plan's default) listing slots climb from the typed Floor. Exactly two of
-/// <see cref="Terraces"/>, <see cref="RiseValue"/> and <see cref="CeilingValue"/> hold a value; the null one is derived
-/// ("auto"). Fewer than two is Flat. There is no stored mode.
-/// </summary>
-public sealed class PriceTerraceSpec
-{
-    public const int MaxTerraces = 100;
-    public static readonly int[] RoundingSteps = [1, 100, 1_000, 5_000, 10_000];
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public int? Terraces { get; set; }
-    /// <summary>Whole gil when <see cref="RiseUnit"/> is Gil, else percent of Floor.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public decimal? RiseValue { get; set; }
-    public TerraceValueUnit RiseUnit { get; set; } = TerraceValueUnit.Percent;
-    /// <summary>Absolute gil when <see cref="CeilingUnit"/> is Gil (per-item only), else percent above Floor.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public decimal? CeilingValue { get; set; }
-    public TerraceValueUnit CeilingUnit { get; set; } = TerraceValueUnit.Gil;
-    /// <summary>Shape curve: one handle height in [0, 1] per terrace, as last edited. Empty is even.</summary>
-    public List<decimal> Shape { get; set; } = [];
-    public int RoundingGil { get; set; } = 1_000;
-    public TerraceLayout Layout { get; set; } = TerraceLayout.Sequential;
-
-    [JsonIgnore]
-    public int HeldCount => (Terraces is null ? 0 : 1) + (RiseValue is null ? 0 : 1) + (CeilingValue is null ? 0 : 1);
-
-    /// <summary>Flat by its fields alone; a held spec can still degenerate to Flat for a given Floor and Surface.</summary>
-    [JsonIgnore]
-    public bool IsFlat => HeldCount < 2 || Terraces <= 1;
-
-    public PriceTerraceSpec Copy() => new()
-    {
-        Terraces = Terraces, RiseValue = RiseValue, RiseUnit = RiseUnit, CeilingValue = CeilingValue, CeilingUnit = CeilingUnit,
-        Shape = [.. Shape ?? []], RoundingGil = RoundingGil, Layout = Layout,
-    };
-
-    public static PriceTerraceSpec? CopyOf(PriceTerraceSpec? spec) => spec?.Copy();
-
-    public static bool Same(PriceTerraceSpec? left, PriceTerraceSpec? right) =>
-        left is null || right is null ? left is null && right is null :
-        left.Terraces == right.Terraces && left.RiseValue == right.RiseValue && left.RiseUnit == right.RiseUnit &&
-        left.CeilingValue == right.CeilingValue && left.CeilingUnit == right.CeilingUnit &&
-        (left.Shape ?? []).SequenceEqual(right.Shape ?? []) && left.RoundingGil == right.RoundingGil && left.Layout == right.Layout;
-}
-
-/// <summary>One item's terracing choice in a plan: a custom spec, or Flat even when the plan default is terraced.</summary>
-public sealed class ListingItemTerraceOverride
-{
-    public uint ItemId { get; set; }
-    public ItemQualityPolicy Quality { get; set; } = ItemQualityPolicy.NqOnly;
-    /// <summary>True: explicitly Flat even when the plan default is terraced.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public bool ForceFlat { get; set; }
-    /// <summary>The custom spec; null with <see cref="ForceFlat"/> false means the item inherits the plan default.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public PriceTerraceSpec? Spec { get; set; }
-
-    public ListingItemTerraceOverride Copy() => new() { ItemId = ItemId, Quality = Quality, ForceFlat = ForceFlat, Spec = Spec?.Copy() };
-
-    public static bool Same(ListingItemTerraceOverride left, ListingItemTerraceOverride right) =>
-        left.ItemId == right.ItemId && left.Quality == right.Quality && left.ForceFlat == right.ForceFlat &&
-        PriceTerraceSpec.Same(left.Spec, right.Spec);
-
-    public static bool Same(IReadOnlyList<ListingItemTerraceOverride> left, IReadOnlyList<ListingItemTerraceOverride> right) =>
-        left.Count == right.Count && left.Zip(right).All(pair => Same(pair.First, pair.Second));
 }
 
 public sealed class TransferPlanListingLink

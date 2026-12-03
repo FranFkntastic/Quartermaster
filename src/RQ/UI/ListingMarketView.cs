@@ -20,13 +20,13 @@ internal sealed partial class ListingMarketView
     /// <summary>One of your listed prices on a character, with the units listed at it.</summary>
     internal readonly record struct Rung(decimal Price, int Units);
     /// <summary>
-    /// A Market cell. <see cref="Competitors"/> is every competing listing, ascending; <see cref="Yours"/> the character's
-    /// own listed prices of the item (its terraces, Floor first) and <see cref="Home"/> its world; <see cref="Note"/> a
-    /// quiet suffix such as <c>· 2 inside</c>.
+    /// A Market cell: the board verdict at <see cref="Mine"/>'s price. <see cref="Competitors"/> is every competing
+    /// listing, ascending; <see cref="Yours"/> the character's own listed prices of the item, lowest first, and
+    /// <see cref="Home"/> its world.
     /// </summary>
     internal sealed record Figure(string Text, ListingStateTone Tone, (int, int, decimal) Sort,
         ListingRow Mine, MarketListing[] Competitors, long? Timestamp, string? Reason,
-        string? Note = null, Rung[]? Yours = null, string? Home = null, ulong Who = 0);
+        Rung[]? Yours = null, string? Home = null, ulong Who = 0);
     private readonly ComplicatedMarketBoardCompetitionClient client;
     private readonly PluginConfiguration config;
     private readonly Action save;
@@ -43,15 +43,13 @@ internal sealed partial class ListingMarketView
     private long listingsRevision = -1, nextRead, oldest;
     private MarketPair[] pairs = [];
     private IReadOnlyList<ListingRetainerRow>? projected;
-    // Each character's verdict per item (its Floor judged on the board), the worst of them per item, and the slots each
+    // Each character's verdict per item (its worst-placed listed price), the worst of them per item, and the slots each
     // item is listed on across the plan's characters.
     private readonly Dictionary<(ulong, MarketPair), Figure> figures = [];
     private readonly Dictionary<MarketPair, Figure> worst = [];
     private readonly Dictionary<ItemKey, (string Name, int Slots)> listedItems = [];
     private int rebuilds;
-    private ItemState? itemState;
     private string homeWorld = "";
-    private readonly TerraceEditor itemEditor = new("item", planLevel: false);
     internal AgentBridgeUiReviewRegistry? Registry { get; set; }
     private sealed record Interest(string? Scope, HashSet<uint> Ids);
     private volatile Interest? interest;
@@ -76,14 +74,14 @@ internal sealed partial class ListingMarketView
         Interlocked.Exchange(ref dirty, 1);
     }
 
-    /// <summary>Whether the Market tab's docked Terracing panel is open; remembered in the plugin configuration.</summary>
-    internal bool TerracingOpen
+    /// <summary>Whether the Market tab's docked Pricing panel is open; remembered in the plugin configuration.</summary>
+    internal bool PricingOpen
     {
-        get => config.MarketTerracingOpen;
+        get => config.MarketPricingOpen;
         set
         {
-            if (config.MarketTerracingOpen == value) return;
-            config.MarketTerracingOpen = value;
+            if (config.MarketPricingOpen == value) return;
+            config.MarketPricingOpen = value;
             save();
         }
     }
@@ -239,7 +237,7 @@ internal sealed partial class ListingMarketView
         var filtered = snapshot?.Items.ToDictionary(p => p.Key, p => p.Value.Listings
             .Where(l => l.Hq == p.Key.Hq && !own.Contains(l.RetainerName + "@" + l.WorldName))
             .OrderBy(l => l.PricePerUnit).ToArray());
-        // Each character's listed prices of an item, lowest first: its terraces, T1 being the Floor the board judges.
+        // Each character's listed prices of an item, lowest first, with the units listed at each.
         var ladders = new Dictionary<(ulong, MarketPair), SortedDictionary<decimal, int>>();
         var seen = new HashSet<ListingRow>(ReferenceEqualityComparer.Instance);
         foreach (var row in rows)
@@ -256,28 +254,25 @@ internal sealed partial class ListingMarketView
                 ladder[listed.UnitPrice.Value] = ladder.GetValueOrDefault(listed.UnitPrice.Value) + listed.Quantity;
             }
         }
-        var verdicts = figures;
-        Figure Verdict(ulong who, MarketPair pair, ListingRow mine, string home)
+        // Each listed price is judged on its own: a competitor under it undercuts the listings at that price.
+        var judged = new Dictionary<(ulong, MarketPair, decimal), Figure>();
+        Figure Judge(ulong who, MarketPair pair, ListingRow mine, string home, decimal price)
         {
-            if (verdicts.TryGetValue((who, pair), out var known)) return known;
+            if (judged.TryGetValue((who, pair, price), out var known)) return known with { Mine = mine };
             var yours = ladders[(who, pair)].Select(p => new Rung(p.Key, p.Value)).ToArray();
-            var floor = yours[0].Price;
-            var top = yours[^1].Price;
             var item = snapshot?.Items.GetValueOrDefault(pair);
             var listings = filtered?.GetValueOrDefault(pair) ?? [];
             var stamp = item?.LastUploadUtcMs is > 0 ? item.LastUploadUtcMs : item?.FetchedUtcMs;
-            var below = listings.Count(l => l.PricePerUnit < floor);
-            var tied = listings.Count(l => l.PricePerUnit == floor);
-            var inside = listings.Count(l => l.PricePerUnit > floor && l.PricePerUnit < top);
-            var delta = below > 0 ? floor - listings[0].PricePerUnit : 0;
+            var below = listings.Count(l => l.PricePerUnit < price);
+            var tied = listings.Count(l => l.PricePerUnit == price);
+            var delta = below > 0 ? price - listings[0].PricePerUnit : 0;
             var reason = snapshot?.Error ?? (item?.Status == "unavailable" ? item.Reason ?? "Unavailable" : null);
             var rank = reason != null || item?.Status is null or "pending" ? 3 : below > 0 ? 0 : tied > 0 ? 1 : 2;
             var label = rank switch { 0 => $"−{delta:N0} · {(item!.Truncated && below == item.Listings.Length ? "≥" : "")}{below} below",
                 1 => $"Tied · {tied}", 2 => "Lowest", _ => reason == null ? "…" : "No data" };
-            // Competitors wedged between your own terraces are expected, not an undercut: a quiet note beside Lowest.
             var fig = new Figure(label, rank < 2 ? ListingStateTone.Amber : rank == 2 ? ListingStateTone.Green : ListingStateTone.Dim,
-                (rank, -below, -delta), mine, listings, stamp, reason, rank == 2 && inside > 0 ? $"· {inside} inside" : null, yours, home, who);
-            verdicts[(who, pair)] = fig;
+                (rank, -below, -delta), mine, listings, stamp, reason, yours, home, who);
+            judged[(who, pair, price)] = fig;
             return fig;
         }
         oldest = 0;
@@ -301,30 +296,23 @@ internal sealed partial class ListingMarketView
                 var pair = Pair(mine);
                 var price = mine.UnitPrice.Value;
                 var key = (pair, price);
-                var verdict = Verdict(who, pair, mine, character.HomeWorldName);
-                var terrace = Array.FindIndex(verdict.Yours!, r => r.Price == price);
-                // The Floor carries the board verdict; an upper terrace is calm: its number, and how many sit below it.
-                var fig = terrace <= 0 || verdict.Sort.Item1 == 3 ? verdict with { Mine = mine } : verdict with
-                {
-                    Text = $"T{terrace + 1}", Tone = ListingStateTone.Dim, Mine = mine,
-                    Note = verdict.Competitors.Count(l => l.PricePerUnit > verdict.Yours![0].Price && l.PricePerUnit < price) is > 0 and var inside
-                        ? $"· {inside} inside" : null,
-                };
+                var fig = Judge(who, pair, mine, character.HomeWorldName, price);
                 if (fig.Timestamp is > 0 && (oldest == 0 || fig.Timestamp < oldest)) oldest = fig.Timestamp.Value;
                 if (previous != key) slots.Add(slot, fig);
                 previous = key;
-                if (!items.TryGetValue(pair, out var prior) || verdict.Sort.CompareTo(prior.Sort) < 0) items[pair] = verdict with { Mine = mine };
+                if (!items.TryGetValue(pair, out var prior) || fig.Sort.CompareTo(prior.Sort) < 0) items[pair] = fig;
+                if (!figures.TryGetValue((who, pair), out var known) || fig.Sort.CompareTo(known.Sort) < 0) figures[(who, pair)] = fig;
             }
             if (items.Count == 0) continue;
             var worst = items.Values.MinBy(f => f.Sort)!;
             if (items.Count > 1)
             {
                 aggregate.Add(row.RetainerId);
-                // An item counts as undercut only when its Floor is undercut or tied.
+                // An item counts as undercut when any of its listed prices is undercut or tied.
                 var count = items.Values.Count(f => f.Sort.Item1 < 2);
                 // An unknown item prevents a truthful count (it isn't evidence of Lowest).
                 var missing = items.Values.FirstOrDefault(f => f.Sort.Item1 == 3);
-                worst = missing ?? worst with { Text = $"{count} of {items.Count} undercut", Note = null, Timestamp = items.Values.Min(f => f.Timestamp) };
+                worst = missing ?? worst with { Text = $"{count} of {items.Count} undercut", Timestamp = items.Values.Min(f => f.Timestamp) };
             }
             summaries[row.RetainerId] = worst;
         }
@@ -342,7 +330,7 @@ internal sealed partial class ListingMarketView
             $"retainer:{r.RetainerId}");
 
     /// <summary>
-    /// A Market cell: the whole cell is the click target (hover lit), focusing its item in the Terracing panel; the cell
+    /// A Market cell: the whole cell is the click target (hover lit), focusing its item in the Pricing panel; the cell
     /// of the focused item carries an outline.
     /// </summary>
     private void DrawCell(Figure? f, Action? expand, string? bridgeId, string id)
@@ -361,8 +349,8 @@ internal sealed partial class ListingMarketView
         ImGui.PopID();
         var hovered = ImGui.IsItemHovered();
         if (bridgeId is not null && f.Mine.UnitPrice.IsKnown)
-            Registry?.RegisterLastItem(bridgeId, $"Focus {f.Mine.ItemName} in the Terracing panel (opens it)",
-                AgentBridgeUiControlKind.Reveal, true, IsFocused(f), f.Note is null ? f.Text : $"{f.Text} {f.Note}", Open);
+            Registry?.RegisterLastItem(bridgeId, $"Focus {f.Mine.ItemName} in the Pricing panel (opens it)",
+                AgentBridgeUiControlKind.Reveal, true, IsFocused(f), f.Text, Open);
         if (hovered)
         {
             ImGui.TableSetBgColor(ImGuiTableBgTarget.CellBg, ImGui.GetColorU32(ImGuiCol.HeaderHovered));
@@ -388,11 +376,6 @@ internal sealed partial class ListingMarketView
         }
         ImGui.SetCursorScreenPos(origin);
         ImGui.TextColored(QuartermasterPalette.Tone(f.Tone), f.Text);
-        if (f.Note is { } note)
-        {
-            ImGui.SameLine(0, 4);
-            ImGui.TextColored(QuartermasterPalette.Info, note);
-        }
         if (f.Timestamp is > 0 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - f.Timestamp > 600000)
         { ImGui.SameLine(); ImGui.TextDisabled(Age(f.Timestamp.Value)); }
     }
@@ -413,9 +396,9 @@ internal sealed partial class ListingMarketView
     private bool WorldColumn => snapshot?.Scopes.FirstOrDefault(s => s.Key == snapshot.Key)?.Kind != "world";
 
     /// <summary>
-    /// The Market cell's hover ladder: competitors in price order (identical ones collapsed) with every one of your terraces
-    /// on that character interleaved (blue), a competitor at one of your prices above it; up to eleven at or under your
-    /// Floor, up to eleven inside your span, and up to two above your top terrace.
+    /// The Market cell's hover ladder: competitors in price order (identical ones collapsed) with every one of your listed
+    /// prices on that character interleaved (blue), a competitor at one of your prices above it; up to eleven at or under
+    /// your lowest price, up to eleven between your lowest and highest, and up to two above your highest.
     /// </summary>
     private void DrawLadderTooltip(Figure f)
     {
@@ -436,11 +419,11 @@ internal sealed partial class ListingMarketView
         void Competitor(MarketListing l) => Row($"{l.PricePerUnit:N0}", $"×{l.Quantity}", l.WorldName, l.RetainerName);
         var competitors = Collapsed(f);
         Rung[] yours = f.Yours is { Length: > 0 } rungs ? rungs : [new Rung(mine.UnitPrice.Value, mine.Quantity)];
-        var terraced = yours.Length > 1;
-        var floor = yours[0].Price;
+        var several = yours.Length > 1;
+        var lowest = yours[0].Price;
         var top = yours[^1].Price;
-        var below = competitors.Where(l => l.PricePerUnit <= floor).Take(11).ToArray();
-        var inside = terraced ? competitors.Where(l => l.PricePerUnit > floor && l.PricePerUnit <= top).ToArray() : [];
+        var below = competitors.Where(l => l.PricePerUnit <= lowest).Take(11).ToArray();
+        var inside = several ? competitors.Where(l => l.PricePerUnit > lowest && l.PricePerUnit <= top).ToArray() : [];
         var hidden = Math.Max(0, inside.Length - 11);
         var queue = below.Concat(inside.Take(11)).ToArray();
         var next = 0;
@@ -453,30 +436,30 @@ internal sealed partial class ListingMarketView
                 if (next == queue.Length && hidden > 0)
                 {
                     ImGui.PushStyleColor(ImGuiCol.Text, QuartermasterPalette.Dim);
-                    Row("…", $"+{hidden}", "", "more inside");
+                    Row("…", $"+{hidden}", "", "more");
                     ImGui.PopStyleColor();
                 }
             }
             ImGui.PushStyleColor(ImGuiCol.Text, QuartermasterPalette.Info);
-            // A flat item keeps today's per-listing quantity; a terrace shows the units it holds.
-            Row($"{yours[t].Price:N0}", $"×{(terraced ? yours[t].Units : mine.Quantity)}", home, terraced ? $"yours · T{t + 1}" : "yours");
+            // One price keeps the per-listing quantity; several prices show the units listed at each.
+            Row($"{yours[t].Price:N0}", $"×{(several ? yours[t].Units : mine.Quantity)}", home, "yours");
             ImGui.PopStyleColor();
         }
-        foreach (var l in competitors.Where(l => l.PricePerUnit > top).Take(terraced ? 2 : Math.Min(2, 11 - below.Length)))
+        foreach (var l in competitors.Where(l => l.PricePerUnit > top).Take(several ? 2 : Math.Min(2, 11 - below.Length)))
             Competitor(l);
         ImGui.EndTable();
     }
 
-    /// <summary>One line of the Board card's ladder: a (collapsed) competitor, or one of your terraces (1-based).</summary>
-    private readonly record struct LadderLine(MarketListing? Them, int Terrace);
+    /// <summary>One line of the Board card's ladder: a (collapsed) competitor, or one of your listed prices (1-based).</summary>
+    private readonly record struct LadderLine(MarketListing? Them, int Yours);
 
     /// <summary>How many ladder lines the Board card shows before it scrolls: the half line hints at more.</summary>
     private const float LadderVisibleLines = 7.5f;
-    private const float LadderCustomLines = 3.5f;
+    private const float LadderMinLines = 3.5f;
 
     /// <summary>
     /// The Board card's ladder, <paramref name="width"/> wide: every competitor in price order (identical ones collapsed,
-    /// those under your Floor in amber) with your terraces interleaved on a subtle fill and their terrace as a chip.
+    /// those under one of your prices in amber) with your listed prices interleaved on a subtle fill.
     /// Scrolls past <see cref="LadderVisibleLines"/> lines.
     /// </summary>
     private void DrawBoardLadder(Figure f, float width, float maxLines)
@@ -484,8 +467,8 @@ internal sealed partial class ListingMarketView
         var mine = f.Mine;
         var competitors = Collapsed(f);
         Rung[] yours = f.Yours is { Length: > 0 } rungs ? rungs : [new Rung(mine.UnitPrice.Value, mine.Quantity)];
-        var terraced = yours.Length > 1;
-        var floor = yours[0].Price;
+        var several = yours.Length > 1;
+        var top = yours[^1].Price;
         var lines = new List<LadderLine>(competitors.Length + yours.Length);
         var next = 0;
         for (var t = 0; t < yours.Length; t++)
@@ -510,7 +493,7 @@ internal sealed partial class ListingMarketView
         {
             ImGui.TableNextRow();
             var them = line.Them;
-            var price = them is null ? yours[line.Terrace - 1].Price : them.PricePerUnit;
+            var price = them is null ? yours[line.Yours - 1].Price : them.PricePerUnit;
             if (them is null)
             {
                 ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(QuartermasterPalette.Run with { W = .11f }));
@@ -519,10 +502,10 @@ internal sealed partial class ListingMarketView
             ImGui.TableNextColumn();
             var text = $"{price:N0}";
             ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, ImGui.GetContentRegionAvail().X - ImGui.CalcTextSize(text).X));
-            if (them is not null && price < floor) ImGui.TextColored(QuartermasterPalette.Amber, text);
+            if (them is not null && price < top) ImGui.TextColored(QuartermasterPalette.Amber, text);
             else ImGui.TextUnformatted(text);
             ImGui.TableNextColumn();
-            var qty = $"×{(them?.Quantity ?? (terraced ? yours[line.Terrace - 1].Units : mine.Quantity))}";
+            var qty = $"×{(them?.Quantity ?? (several ? yours[line.Yours - 1].Units : mine.Quantity))}";
             if (them is null) ImGui.TextUnformatted(qty); else ImGui.TextDisabled(qty);
             if (world)
             {
@@ -531,63 +514,20 @@ internal sealed partial class ListingMarketView
             }
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(them?.RetainerName ?? "yours");
-            if (them is null)
-            {
-                if (terraced) Chip($"T{line.Terrace}");
-                ImGui.PopStyleColor();
-            }
+            if (them is null) ImGui.PopStyleColor();
         });
         ImGui.EndTable();
     }
 
-    /// <summary>A small filled tag after the last item, such as a terrace number.</summary>
-    private static void Chip(string label)
-    {
-        var s = ImGuiHelpers.GlobalScale;
-        ImGui.SameLine(0, 4 * s);
-        var origin = ImGui.GetCursorScreenPos();
-        var size = ImGui.CalcTextSize(label);
-        var pad = 3 * s;
-        ImGui.Dummy(new Vector2(size.X + (2 * pad), size.Y));
-        var draw = ImGui.GetWindowDrawList();
-        draw.AddRectFilled(origin, origin + new Vector2(size.X + (2 * pad), size.Y), ImGui.GetColorU32(QuartermasterPalette.Run with { W = .22f }), 2 * s);
-        draw.AddText(origin + new Vector2(pad, 0), ImGui.GetColorU32(QuartermasterPalette.Info), label);
-    }
-
-    /// <summary>Whether a Market cell shows the item focused in the Terracing panel.</summary>
+    /// <summary>Whether a Market cell shows the item focused in the Pricing panel.</summary>
     private bool IsFocused(Figure f) => focused == new ItemKey(f.Mine.ItemId, ListingRetainerProjection.Quality(f.Mine));
 
-    /// <summary>Focuses and selects a Market cell's item in the Terracing panel's item table and opens the panel.</summary>
+    /// <summary>Focuses and selects a Market cell's item in the Pricing panel's item table and opens the panel.</summary>
     private void Focus(Figure f)
     {
         if (!f.Mine.UnitPrice.IsKnown) return;
         focusedWho = f.Who;
         FocusRow(new ItemKey(f.Mine.ItemId, ListingRetainerProjection.Quality(f.Mine)), select: true, scroll: true);
-        TerracingOpen = true;
-    }
-
-    /// <summary>The draft-derived facts of the focused item, recomputed only when the draft changes.</summary>
-    private sealed record ItemState(ListingPlanDraft Draft, int Version, uint ItemId, ItemQualityPolicy Quality, int Largest,
-        bool LayoutApplies, ListingItemTerraceOverride? Override);
-
-    private ItemState State(uint itemId, ItemQualityPolicy quality)
-    {
-        var draft = session.Draft!;
-        if (itemState is { } known && ReferenceEquals(known.Draft, draft) && known.Version == session.Version &&
-            known.ItemId == itemId && known.Quality == quality) return known;
-        var surfaces = session.TerraceSurfaces(itemId, quality);
-        return itemState = new ItemState(draft, session.Version, itemId, quality,
-            surfaces.Count == 0 ? 0 : surfaces.Max(s => s.Surface.Slots),
-            surfaces.Any(s => s.Surface.Retainers.Count(r => r.Slots > 0) > 1),
-            session.ItemTerrace(itemId, quality));
-    }
-
-    /// <summary>A thin rule across a card's inner width.</summary>
-    internal static void Divider(float width)
-    {
-        var s = ImGuiHelpers.GlobalScale;
-        var origin = ImGui.GetCursorScreenPos();
-        ImGui.Dummy(new Vector2(width, 7 * s));
-        ImGui.GetWindowDrawList().AddLine(origin + new Vector2(0, 3 * s), origin + new Vector2(width, 3 * s), TerraceEditor.InsetBorder);
+        PricingOpen = true;
     }
 }

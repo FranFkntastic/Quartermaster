@@ -808,20 +808,6 @@ internal sealed partial class MarketRunPane(Func<uint, uint?> resolveWorkshopPro
 
     // ---- Item table ------------------------------------------------------------------------------
 
-    /// <summary>
-    /// A terraced item's planned price span, <c>800,000–920,000 · 4 terraces</c> (terraces per character); null when the
-    /// item has one planned price.
-    /// </summary>
-    private static string? PriceSpan(ListingPlanDraft draft, MarketRunItem item)
-    {
-        var planned = draft.Assignments.Where(a => a.ItemId == item.ItemId && a.Quality == item.Quality && a.Enabled &&
-            a.ListingCount > 0 && a.UnitPrice > 0).ToArray();
-        if (planned.Select(a => a.UnitPrice).Distinct().Skip(1).FirstOrDefault() == 0) return null;
-        var terraces = planned.GroupBy(a => a.EffectiveOwner(draft.Owner).LocalContentId ?? 0)
-            .Max(c => c.Select(a => a.UnitPrice).Distinct().Count());
-        return $"{planned.Min(a => a.UnitPrice):N0}–{planned.Max(a => a.UnitPrice):N0}" + (terraces > 1 ? $" · {terraces} terraces" : "");
-    }
-
     private readonly record struct HeaderCell(float X, float Width, float Label);
 
     /// <summary>A header cell; ImGui's header item has zero layout width, so followers position from this.</summary>
