@@ -184,6 +184,9 @@ public sealed class CourierIpcService
                 providerInstanceId,
                 // SubmitCourierTransfer accepts extraDeliveries: one pickup dropped off with several destinations in one run.
                 supportsMultiDropoff = true,
+                // SubmitCourierTransfer accepts extraPickups: further roster characters' bag or retainer stock picked up
+                // for the destination in the same run.
+                supportsExtraPickups = true,
                 loggedIn,
                 carrier,
                 bridge = bridgeView,
@@ -300,12 +303,16 @@ public sealed class CourierIpcService
             .Append('|').Append(request.ReturnOwner ? '1' : '0').Append(request.ReturnDestinationHome ? '1' : '0').Append(request.ReturnCarrier ? '1' : '0');
         void Items(IReadOnlyList<CourierTransferRequestItem>? items)
         {
-            foreach (var item in (items ?? []).GroupBy(i => (i.ItemId, i.IsHq, i.RetainerId)).OrderBy(g => g.Key.ItemId).ThenBy(g => g.Key.IsHq).ThenBy(g => g.Key.RetainerId))
+            foreach (var item in (items ?? []).GroupBy(i => (i.ItemId, i.IsHq, i.RetainerId, i.FromRetainers))
+                         .OrderBy(g => g.Key.ItemId).ThenBy(g => g.Key.IsHq).ThenBy(g => g.Key.RetainerId).ThenBy(g => g.Key.FromRetainers))
             {
                 canonical.Append('|').Append(N(item.Key.ItemId)).Append('|').Append(item.Key.IsHq ? '1' : '0').Append('|').Append(N(item.Sum(i => (long)i.Quantity)));
                 // Absent before retainer targets existed: a request without them hashes exactly as it always did.
                 if (item.Key.RetainerId is { } retainer)
                     canonical.Append("|r").Append(retainer.ToString(CultureInfo.InvariantCulture));
+                // Absent before retainer pickups existed: a request without them hashes exactly as it always did.
+                if (item.Key.FromRetainers)
+                    canonical.Append("|fr");
             }
         }
         Items(request.Items);
@@ -314,6 +321,14 @@ public sealed class CourierIpcService
         {
             canonical.Append("|d").Append(N((long)(extra.Destination?.LocalContentId ?? 0))).Append('|').Append(N(extra.Destination?.HomeWorldId ?? 0));
             Items(extra.Items);
+        }
+        // Absent before further pickups existed: a request without them hashes exactly as it always did.
+        foreach (var pickup in (request.ExtraPickups ?? []).OrderBy(x => x.Source?.LocalContentId ?? 0).ThenBy(x => x.Source?.HomeWorldId ?? 0))
+        {
+            canonical.Append("|p").Append(N((long)(pickup.Source?.LocalContentId ?? 0))).Append('|').Append(N(pickup.Source?.HomeWorldId ?? 0));
+            foreach (var retainer in (pickup.SourceRetainerIds ?? []).Distinct().Order())
+                canonical.Append("|sr").Append(retainer.ToString(CultureInfo.InvariantCulture));
+            Items(pickup.Items);
         }
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToString()))).ToLowerInvariant();
     }
@@ -372,6 +387,7 @@ public sealed class CourierIpcService
         var cfg = settings();
         static OwnerScope? Named(CourierTransferCharacter? who) => who == null ? null :
             new OwnerScope { LocalContentId = who.LocalContentId, HomeWorldId = who.HomeWorldId, CharacterName = who.CharacterName, HomeWorldName = who.HomeWorldName };
+        static CourierTransferItem Item(CourierTransferRequestItem i) => new(i.ItemId, i.ItemName, i.IsHq, i.Quantity, i.RetainerId, i.FromRetainers);
         OwnerScope? Roster(CourierTransferCharacter? who) => Named(who) is { } named ? cfg.LocalRoster.FirstOrDefault(o => CourierPlanner.Exact(o, named)) : null;
         // The configured carrier may be the source: it then delivers stock it already holds.
         var fromCarrier = cfg.Carrier is { HasStableIdentity: true } && CourierPlanner.Exact(Named(request.Source), cfg.Carrier);
@@ -386,7 +402,16 @@ public sealed class CourierIpcService
             if (Roster(extra.Destination) is not { } further)
                 return Ack(requestId, null, "rejected", "OutsideClientRoster",
                     $"Every further destination must be a character of this client's service account ({extra.Destination?.CharacterName ?? "unknown"} is not).");
-            extras.Add(new(further, [.. (extra.Items ?? []).Select(i => new CourierTransferItem(i.ItemId, i.ItemName, i.IsHq, i.Quantity, i.RetainerId))]));
+            extras.Add(new(further, [.. (extra.Items ?? []).Select(Item)]));
+        }
+        var pickups = ImmutableArray.CreateBuilder<CourierTransferPickup>();
+        foreach (var pickup in request.ExtraPickups ?? [])
+        {
+            if (Roster(pickup.Source) is not { } giver)
+                return Ack(requestId, null, "rejected", "OutsideClientRoster",
+                    $"Every further pickup must be from a character of this client's service account ({pickup.Source?.CharacterName ?? "unknown"} is not).");
+            pickups.Add(new(giver, [.. (pickup.Items ?? []).Select(Item)],
+                pickup.SourceRetainerIds is { Count: > 0 } only ? [.. only.Distinct()] : default));
         }
         var live = localBags();
         var carrierPeer = CarrierPeer(cfg);
@@ -401,11 +426,13 @@ public sealed class CourierIpcService
             return Ack(requestId, null, "rejected", "OwnerNotPaired",
                 $"{initiator.CharacterName} is not paired as an owner on {cfg.Carrier!.CharacterName}'s Quartermaster Courier settings.");
         var order = new CourierTransferOrder(source, destination, request.GilAmount,
-            [.. (request.Items ?? []).Select(i => new CourierTransferItem(i.ItemId, i.ItemName, i.IsHq, i.Quantity, i.RetainerId))],
-            request.ReturnDestinationHome, requestId, extras.Count == 0 ? default : extras.ToImmutable());
+            [.. (request.Items ?? []).Select(Item)],
+            request.ReturnDestinationHome, requestId, extras.Count == 0 ? default : extras.ToImmutable(),
+            pickups.Count == 0 ? default : pickups.ToImmutable());
         var named = order.Items.Any(i => i.RetainerId != null) || extras.Any(x => x.Items.Any(i => i.RetainerId != null));
+        // Pickups are checked against the givers' observed bags and retainers, so they need the observed locations too.
         var (plan, refusal) = CourierTransferPlanner.Build(order, cfg, carrierPeer?.Bags, live, metadata, worldRegion, bridge(),
-            named ? locations?.Invoke() : null, retainerName);
+            named || extras.Count > 0 || pickups.Count > 0 ? locations?.Invoke() : null, retainerName);
         if (refusal != null || plan == null)
             return Ack(requestId, null, "rejected", refusal?.Code ?? "PlanningFailed", refusal?.Message ?? "No plan.");
         plan = plan with { RequestHash = hash };
@@ -418,12 +445,19 @@ public sealed class CourierIpcService
         launched = (requestId, run, hash);
         var gil = plan.Trips.SelectMany(t => t.Manifest).Where(s => s.IsGil).Sum(s => (long)s.Units);
         var stacks = plan.Trips.SelectMany(t => t.Manifest).Count(s => !s.IsGil);
-        // Every destination in delivery order (the first trip's drop-offs; the order's own destination is last).
+        // Every destination in delivery order (the first trip's drop-offs; the order's own destination is last). A trip
+        // planned as visits delivers to each visit that takes a hand-in.
         var receivers = extras.Count == 0 ? destination.CharacterName
-            : string.Join(", ", plan.Trips.SelectMany(t => t.AllDeliveries()).Select(d => d.Destination.CharacterName).Distinct(StringComparer.Ordinal));
+            : string.Join(", ", plan.Trips.SelectMany(t => t.Visited
+                    ? t.Visits.Where(v => !v.HandIn.IsDefaultOrEmpty).Select(v => v.Character)
+                    : t.AllDeliveries().Select(d => d.Destination))
+                .Select(who => who.CharacterName).Distinct(StringComparer.Ordinal));
+        // Every giver: the source, then each further pickup.
+        var givers = pickups.Count == 0 ? source.CharacterName
+            : string.Join(" + ", pickups.Select(p => p.Source.CharacterName).Prepend(source.CharacterName).Distinct(StringComparer.Ordinal));
         return Ack(requestId, run, "accepted", null, fromCarrier
             ? $"{source.CharacterName} → {receivers}: {gil:N0} gil, {stacks} stack(s) from the carrier's bags via {plan.Trips[^1].Dropoff.Label}."
-            : $"{source.CharacterName} → {receivers}: {gil:N0} gil, {stacks} stack(s) in {plan.Trips.Length} trip(s) via " +
+            : $"{givers} → {receivers}: {gil:N0} gil, {stacks} stack(s) in {plan.Trips.Length} trip(s) via " +
               $"{plan.Trips[0].Pickup.Label} / {plan.Trips[^1].Dropoff.Label}.");
     }
 
