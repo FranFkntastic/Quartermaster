@@ -1190,6 +1190,15 @@ public sealed class CourierConductor
                         else if (r.CarrierMove == null && r.Custody.IsEmpty && CarrierVisit(r, steps, r.Cursor, -1) == null &&
                             CarrierVisit(r, steps, r.Cursor, 1) is { } firstVisit)
                             Launch(new(Guid.NewGuid(), CourierCommand.Travel, firstVisit.Character, firstVisit.Bell));
+                        // The previous visit's character, met off its home world (at the cross-region bridge), goes home
+                        // before the next one is switched to, so it is never left on a visited data center: always one that
+                        // handed out (as a trip's source does), one that only took a delivery in when the run sends
+                        // destinations home. A resumed step whose switch already ran skips it.
+                        var prior = s.Dropoff > 0 ? VisitOf(t, s with { Dropoff = s.Dropoff - 1 })
+                            : s.Trip > 0 && r.Plan.Trips[s.Trip - 1].Visited ? r.Plan.Trips[s.Trip - 1].Visits[^1] : null;
+                        if (prior != null && prior.Bell.World != prior.Character.HomeWorldId && !CourierPlanner.Exact(prior.Character, visit.Character) &&
+                            (!prior.HandOut.IsDefaultOrEmpty || r.Plan.ReturnDestinationHome) && CourierPlanner.Exact(owner.Character, prior.Character))
+                            await calls.Call(prior.HandOut.IsDefaultOrEmpty ? "DestinationReturnHome" : "SourceReturnHome", Deadline.DataCenterSeconds, worlds.ReturnHomeAsync);
                         await Switch(visit.Character, visit.Bell.World); await Meet(visit.Bell); break;
                     }
                     case CourierPhase.CarrierToSource when t.Visited:

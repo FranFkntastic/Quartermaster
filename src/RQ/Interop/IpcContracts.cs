@@ -120,6 +120,13 @@ public sealed record CourierTransferRequestItem
     public int Quantity { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ulong? RetainerId { get; init; }
+    /// <summary>
+    /// Only on a <see cref="CourierTransferRequestPickup"/> item (GetCourierStatus <c>supportsExtraPickups</c>): true draws
+    /// the units from the pickup source's observed retainers (only its SourceRetainerIds when named); false (the default,
+    /// omitted) takes them from its bags. Refused as InvalidManifest on the order's own items and further deliveries.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool FromRetainers { get; init; }
 }
 
 /// <summary>
@@ -149,6 +156,28 @@ public sealed record CourierTransferRequest
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<CourierTransferDeliveryRequest>? ExtraDeliveries { get; init; }
+    /// <summary>
+    /// Optional (GetCourierStatus <c>supportsExtraPickups</c>): further roster characters the carrier picks items up from
+    /// in the same run, every item bound for Destination. A pickup source may also be a further destination: it takes its
+    /// delivery in and hands its pickup out in one visit. Not supported when Source is the carrier. Refusals:
+    /// InvalidParticipants, OutsideClientRoster, SourceShort, SourceRetainerUnreachableAtPlaza, SourceBagsUnobserved,
+    /// SourceBagsFull, SourceRetainerShort. Absent or empty: the transfer plans exactly as before.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<CourierTransferRequestPickup>? ExtraPickups { get; init; }
+}
+
+/// <summary>
+/// One further pickup of a courier transfer: a roster character and the items the carrier takes from it for the
+/// transfer's Destination. SourceRetainerIds (optional) restricts retainer withdrawals (items with FromRetainers) to
+/// those retainers of Source; absent or empty, any of its observed retainers may supply them.
+/// </summary>
+public sealed record CourierTransferRequestPickup
+{
+    public CourierTransferCharacter? Source { get; init; }
+    public IReadOnlyList<CourierTransferRequestItem>? Items { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<ulong>? SourceRetainerIds { get; init; }
 }
 
 /// <summary>One further destination of a multi-drop-off courier transfer and the items bound for it.</summary>
